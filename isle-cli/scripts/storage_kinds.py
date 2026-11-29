@@ -27,6 +27,8 @@ KINDS = {
                            requires=((('program', 'docker'), ('image', 'registry')),)),
     'git': dict(servedBy='the forge (Forgejo)',
                 requires=((('program', 'docker'), ('image', 'codeberg.org/forgejo/forgejo')),)),
+    'container-runtime': dict(servedBy="this machine's Docker, its data folder (data-root) on the partition",
+                              requires=((('program', 'docker'),),)),
 }
 #: kind -> the clients that must trust the isle name serving it, beyond the system store and the browsers that take the
 #: root once.  isle trust reads this (through trust_targets.py) and keeps those clients current on every device.
@@ -59,6 +61,7 @@ ROLE = {
     'backup': ('plain-folder', ('kept',), ('machine',)),
     'scratch': ('plain-folder', ('kept',), ('machine',)),
     'transfer': ('plain-folder', ('carried',), ('isle',)),
+    'container-data': ('container-runtime', ('kept',), ('machine',)),   # isle storage docker-root moves Docker here
 }
 LISTS = {'kind': KINDS, 'need': NEEDS, 'association': ASSOCIATIONS}
 READY, NOT_READY, NOT_KNOWN = 'ready', 'not ready', 'not known'

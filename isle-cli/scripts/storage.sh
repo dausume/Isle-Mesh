@@ -20,6 +20,8 @@
 #   partition mount <filesystem-identifier> --at <folder> | partition unmount <filesystem-identifier>: root; writes, starts, stops and
 #     removes one systemd mount unit that names the filesystem by its identifier (/etc/fstab is never written);
 #   device health <serial>: root; reads the disk's own health report (smartctl) and keeps the result in those records;
+#   docker-root status|plan (read-only) | move|finish --expect <plan-id> (root): where this machine's Docker keeps its
+#     data; move puts it on the partition with the role container-data (storage_docker_root.py).
 #   units apply --dataset D: root, journaled (rewrites the dataset's systemd units on the hosting device).
 #   units prove --dataset D: root; starts the sync unit now (the sync it starts is the journaled operation).
 #   (reconcile.sh runs storage_units.py after-update itself; it is not a verb here.)
@@ -50,7 +52,7 @@ case "$verb" in
         fi
         case "${2:-}" in check|prove) ;; *) echo "Usage: isle storage units check [--dataset D] | apply --dataset D [--overrides keep|remove] | prove --dataset D" >&2; exit 1 ;; esac
         shift; exec python3 "$here/storage_units.py" "$@" ;;
-    device|partition|role|kind|need|association|slot)  # what this machine has, by serial and by filesystem identifier, the role of each
+    device|partition|role|kind|need|association|slot|docker-root)  # what this machine has, by serial and by filesystem identifier, the role of each
         # partition, and the fixed lists a role points at (kind of storage, distribution need, association)
         exec python3 "$here/storage_roles.py" "$@" ;;
     authorize-placement|accept-placement)

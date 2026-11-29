@@ -171,10 +171,12 @@ class TheKindsFact(Case):
 
     def test_it_is_one_word_for_each_kind(self):
         self.assertEqual(self.said(), dict(schemaVersion=1, kinds={'plain-folder': 'ready', 'file-pool': 'not ready',
-                                                                   'image-registry': 'not ready', 'git': 'not ready'}))
+                                                                   'image-registry': 'not ready', 'git': 'not ready',
+                                                                   'container-runtime': 'not ready'}))
         self.assertEqual(self.commands, [])                                     # no Docker on the path: it is not asked
         self.programs, self.images = {'docker'}, ['registry']
-        self.assertEqual(self.said()['kinds'], {'plain-folder': 'ready', 'file-pool': 'not ready', 'image-registry': 'ready', 'git': 'not ready'})
+        self.assertEqual(self.said()['kinds'], {'plain-folder': 'ready', 'file-pool': 'not ready', 'image-registry': 'ready', 'git': 'not ready',
+                                                 'container-runtime': 'ready'})
         self.programs = {'weed'}
         self.assertEqual(self.said()['kinds']['file-pool'], 'ready')            # the program alone is one whole way
         text = si.kinds_fact(self.m)
@@ -184,7 +186,8 @@ class TheKindsFact(Case):
 
     def test_a_docker_that_does_not_answer_is_not_known(self):
         self.programs, self.docker = {'docker'}, 1
-        self.assertEqual(self.said()['kinds'], {'plain-folder': 'ready', 'file-pool': 'not known', 'image-registry': 'not known', 'git': 'not known'})
+        self.assertEqual(self.said()['kinds'], {'plain-folder': 'ready', 'file-pool': 'not known', 'image-registry': 'not known', 'git': 'not known',
+                                                 'container-runtime': 'ready'})   # only the program is needed: it is on the path
         self.docker = subprocess.TimeoutExpired('docker', 15)
         self.assertEqual(self.said()['kinds']['image-registry'], 'not known')
 
@@ -226,9 +229,11 @@ class ReadingKinds(unittest.TestCase):
 
     def test_a_good_report_is_read(self):
         each, at = self.read(kinds(file_pool='not ready', git='not known'))
-        self.assertEqual((each, at.isoformat()), ({'plain-folder': 'ready', 'file-pool': 'not ready', 'image-registry': 'ready', 'git': 'not known'}, AT))
+        self.assertEqual((each, at.isoformat()), ({'plain-folder': 'ready', 'file-pool': 'not ready', 'image-registry': 'ready', 'git': 'not known',
+                                                'container-runtime': 'ready'}, AT))
         each, _ = self.read(dict(schemaVersion=1, kinds={'git': 'ready', 'tape; rm': 'ready', 'cold-store': 'x\x1b[31m'}))
-        self.assertEqual(each, {'plain-folder': 'not reported', 'file-pool': 'not reported', 'image-registry': 'not reported', 'git': 'ready'})   # a kind this version does not know is left out; one not named is not reported
+        self.assertEqual(each, {'plain-folder': 'not reported', 'file-pool': 'not reported', 'image-registry': 'not reported', 'git': 'ready',
+                              'container-runtime': 'not reported'})   # a kind this version does not know is left out; one not named is not reported
 
     def test_anything_else_is_not_read(self):
         for bad in ('{not json', '[]', kinds(git='fine'), kinds(git='x\x1b[31m'), kinds(git=['ready']), kinds(git=True), kinds(git='not reported '),
@@ -421,7 +426,7 @@ class TheKindsOfTheIsle(Case):
         lines = text.splitlines()
         self.assertEqual(lines[0].split(), ['DEVICE'] + list(sk.KINDS) + ['REPORTED'])
         self.assertEqual([' '.join(line.split()) for line in lines[1:3]],
-                         ['core1 ready not ready ready not reported 60 min ago', 'pol ready not known not ready ready 10 min ago'])
+                         ['core1 ready not ready ready not reported ready 60 min ago', 'pol ready not known not ready ready ready 10 min ago'])
         for words in ('econ: no report of its kinds of storage yet (its isle CLI may be older than this view).',
                       'odd: its report of kinds cannot be read by this version of the isle CLI.',
                       'This is what each machine last reported, not a check.', 'on the machine itself: isle storage kind list --table'):

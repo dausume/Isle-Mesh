@@ -69,12 +69,13 @@ class TheLists(unittest.TestCase):
         self.assertEqual({kind for kind, _, _ in sk.ROLE.values()}, set(sk.KINDS))      # no kind that no role uses
 
     def test_the_table_as_it_was_agreed(self):
-        self.assertEqual(list(sk.KINDS), ['plain-folder', 'file-pool', 'image-registry', 'git'])
+        self.assertEqual(list(sk.KINDS), ['plain-folder', 'file-pool', 'image-registry', 'git', 'container-runtime'])
         self.assertEqual(list(sk.NEEDS), ['kept', 'served', 'pooled', 'cached', 'installed', 'carried', 'taken'])
         self.assertEqual(list(sk.ASSOCIATIONS), ['isle', 'app', 'machine', 'release'])
         self.assertEqual({role: kind for role, (kind, _, _) in sk.ROLE.items()}, {
             'package-repo': 'plain-folder', 'distribution': 'plain-folder', 'backup': 'plain-folder', 'scratch': 'plain-folder',
-            'transfer': 'plain-folder', 'blob': 'file-pool', 'assets': 'file-pool', 'registry': 'image-registry', 'git': 'git'})
+            'transfer': 'plain-folder', 'blob': 'file-pool', 'assets': 'file-pool', 'registry': 'image-registry', 'git': 'git',
+            'container-data': 'container-runtime'})
         # a restore must not need the pool to be running: device-backups are a plain folder, kept on their machine
         self.assertEqual(sk.ROLE['backup'], ('plain-folder', ('kept',), ('machine',)))
         self.assertEqual(sk.ROLE['assets'], ('file-pool', ('pooled', 'cached', 'taken'), ('app', 'isle')))
@@ -85,7 +86,8 @@ class TheLists(unittest.TestCase):
             'plain-folder': 'nothing more',
             'file-pool': WEED + '; or ' + DOCKER + ' and ' + POOL_IMAGE,
             'image-registry': DOCKER + ' and ' + REGISTRY_IMAGE,
-            'git': DOCKER + ' and ' + FORGE_IMAGE})
+            'git': DOCKER + ' and ' + FORGE_IMAGE,
+            'container-runtime': DOCKER})
 
 
 class WhatTheMachineHas(Case):
@@ -182,16 +184,16 @@ class TheListings(Case):
         self.assertEqual(self.m.call('kind', 'list', '--table'), 0)
         lines = self.m.text().splitlines()
         self.assertEqual(lines[0].split()[:4], ['KIND', 'ROLES', 'THIS', 'MACHINE'])
-        self.assertEqual([line.split()[0] for line in lines[1:5]], list(sk.KINDS))
+        self.assertEqual([line.split()[0] for line in lines[1:6]], list(sk.KINDS))
         self.assertIn('blob, assets', lines[2]); self.assertIn('not ready', lines[2])
         self.assertRegex(lines[3], r'^image-registry\s+registry\s+ready\s')
-        self.assertEqual(lines[5:], ['For file-pool this machine does not have: %s; %s.' % (WEED, POOL_IMAGE),
+        self.assertEqual(lines[6:], ['For file-pool this machine does not have: %s; %s.' % (WEED, POOL_IMAGE),
                                      'For git this machine does not have: %s.' % FORGE_IMAGE])
         self.docker = 1
         self.assertEqual(self.m.call('--table', 'kind', 'list'), 0)
         lines = self.m.text().splitlines()
         self.assertRegex(lines[3], r'^image-registry\s+registry\s+not known\s')
-        self.assertEqual(lines[5:], ['For file-pool this machine does not have: %s.' % WEED, sk.NO_ANSWER])
+        self.assertEqual(lines[6:], ['For file-pool this machine does not have: %s.' % WEED, sk.NO_ANSWER])
 
     def test_need_list(self):
         self.assertEqual(self.m.call('need', 'list'), 0)
@@ -199,9 +201,9 @@ class TheListings(Case):
         self.assertEqual((data['ok'], data['operation'], data['readOnly']), (True, 'storage.need.list', True))
         rows = data['result']['needs']
         self.assertEqual([r['need'] for r in rows], list(sk.NEEDS))
-        self.assertEqual(rows[0], dict(need='kept', meaning='used only on the machine it sits on', planDoes='nothing', roles=['backup', 'scratch']))
+        self.assertEqual(rows[0], dict(need='kept', meaning='used only on the machine it sits on', planDoes='nothing', roles=['backup', 'scratch', 'container-data']))
         self.assertEqual({r['need']: r['roles'] for r in rows}, dict(
-            kept=['backup', 'scratch'], served=['package-repo', 'distribution', 'registry', 'git'], pooled=['blob', 'assets'],
+            kept=['backup', 'scratch', 'container-data'], served=['package-repo', 'distribution', 'registry', 'git'], pooled=['blob', 'assets'],
             cached=['registry', 'assets'], installed=[], carried=['distribution', 'transfer'], taken=['assets']))
         self.assertEqual(self.m.call('need', 'list', '--table'), 0)
         lines = self.m.text().splitlines()
@@ -216,12 +218,12 @@ class TheListings(Case):
         self.assertEqual(data['operation'], 'storage.association.list')
         self.assertEqual({r['association']: r['roles'] for r in data['result']['associations']}, dict(
             isle=['package-repo', 'distribution', 'registry', 'blob', 'git', 'assets', 'transfer'], app=['blob', 'assets'],
-            machine=['backup', 'scratch'], release=['distribution']))
+            machine=['backup', 'scratch', 'container-data'], release=['distribution']))
         self.assertEqual(data['result']['associations'][3]['meaning'], 'one release (its packet)')
         self.assertEqual(self.m.call('association', 'list', '--table'), 0)
         lines = self.m.text().splitlines()
         self.assertEqual((len(lines), lines[0].split()[:2]), (5, ['BELONGS', 'TO']))
-        self.assertRegex(lines[3], r'^machine\s+backup, scratch\s+one machine$')
+        self.assertRegex(lines[3], r'^machine\s+backup, scratch, container-data\s+one machine$')
         self.assertEqual((self.looked, self.commands), ([], []))
 
     def test_anything_else_is_the_usage(self):
@@ -346,7 +348,7 @@ class ThroughThePublicDispatch(Case):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual([row[word] for row in json.loads(result.stdout)['result'][key]], list(names))
             if word == 'kind':
-                self.assertEqual([row['thisMachine'] for row in json.loads(result.stdout)['result'][key]], ['ready'] * 4)
+                self.assertEqual([row['thisMachine'] for row in json.loads(result.stdout)['result'][key]], ['ready'] * 5)
         result = subprocess.run(['node', str(ENTRY), 'storage', 'kind', 'show'], env=env, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 2)
         self.assertIn('Usage', result.stdout)

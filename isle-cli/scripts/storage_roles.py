@@ -34,7 +34,7 @@ RECORDS = Path('/etc/isle-mesh/storage/device-records.json')
 MARKER = 'isle-partition.json'
 MARKER_KIND = 'isle.storage.partition'
 MARKER_MAX = 65536
-ROLES = ('package-repo', 'distribution', 'registry', 'blob', 'git', 'assets', 'backup', 'scratch', 'transfer')
+ROLES = ('package-repo', 'distribution', 'registry', 'blob', 'git', 'assets', 'backup', 'scratch', 'transfer', 'container-data')
 CLASSES = {'fixed': 'stays in this machine', 'dock': 'a disk in a dock, which may be away',
            'flash': 'an ordinary USB flash drive, which may be away'}
 MAY_BE_AWAY = ('dock', 'flash')
@@ -474,6 +474,9 @@ def main(argv=None, io=None):
     if words[:1] in (['kind'], ['need'], ['association']):
         import storage_kinds
         return storage_kinds.main(io, argv)
+    if words[:1] == ['docker-root']:
+        import storage_docker_root
+        return storage_docker_root.main(io, argv)
     if words[:1] == ['slot']:
         import storage_slots
         return storage_slots.main(io, argv)
