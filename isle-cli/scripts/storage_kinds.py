@@ -28,8 +28,28 @@ KINDS = {
     'git': dict(servedBy='the forge (Forgejo)',
                 requires=((('program', 'docker'), ('image', 'codeberg.org/forgejo/forgejo')),)),
     'container-runtime': dict(servedBy="this machine's Docker, its data folder (data-root) on the partition",
-                              requires=((('program', 'docker'),),)),
+                              requires=((('program', 'docker'),),), classes=('fixed',),
+                              why='every device of the isle runs on its Docker, and Docker does not start while its '
+                                  'disk is away'),
 }
+#: kind -> the device classes its partition may be on; a kind not named here may be on any class.
+#: A role of such a kind is refused on another class at assign, and by the verb that uses it.
+
+
+def classes(kind):
+    """The device classes a partition of this kind may be on, or None for any."""
+    return KINDS[kind].get('classes')
+
+
+def wrong_class(roles, device_class):
+    """The refusal, in words, when one of these roles may not be on a device of this class; else None."""
+    for role in roles:
+        kind = ROLE[role][0]
+        allowed = classes(kind)
+        if allowed and device_class not in allowed:
+            return 'the role %s must be on a %s device (%s); this device is %s' % (
+                role, ' or '.join(allowed), KINDS[kind]['why'], device_class or 'not registered')
+    return None
 #: kind -> the clients that must trust the isle name serving it, beyond the system store and the browsers that take the
 #: root once.  isle trust reads this (through trust_targets.py) and keeps those clients current on every device.
 TRUST = {

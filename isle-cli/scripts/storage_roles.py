@@ -313,6 +313,9 @@ def assign(io, identifier, asked):
         if not serial: return _refuse(io, what, 'its device reports no serial, so the device cannot be registered')
         if serial not in records['devices']:
             return _refuse(io, what, 'its device (serial %s) is not registered. First: sudo isle storage device register %s --class %s' % (serial, shlex.quote(serial), '|'.join(CLASSES)))
+        import storage_kinds
+        wrong = storage_kinds.wrong_class(wanted, records['devices'][serial].get('class'))
+        if wrong: return _refuse(io, what, wrong)
         if row['system']: return _refuse(io, what, 'partition %s carries the running system of this machine' % row['name'])
         if row['markerProblem']: return _refuse(io, what, row['markerProblem'])
         if row['marker'] and row['marker']['filesystemUuid'] != identifier:

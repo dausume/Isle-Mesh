@@ -103,8 +103,9 @@ def carrier(io):
         raise Refused('the partition with the role %s is not mounted whole and writable' % ROLE)
     if row.get('filesystem') not in FILESYSTEMS:
         raise Refused('Docker keeps its data on %s; that partition is %s' % (' or '.join(FILESYSTEMS), row.get('filesystem')))
-    if row['deviceClass'] == 'flash':
-        raise Refused('a flash device can be taken away while Docker runs from it')
+    import storage_kinds
+    wrong = storage_kinds.wrong_class([ROLE], row['deviceClass'])
+    if wrong: raise Refused(wrong)
     return row
 
 
@@ -136,8 +137,6 @@ def _say_plan(io, p, ident):
         len(p['running']), 'thing' if len(p['running']) == 1 else 'things'))
     for item in p['running']: io.say('    ' + item)
     if p['swarm'] == 'active': io.say('  this machine is in a swarm: its node is down while Docker is stopped')
-    if p['deviceClass'] == 'dock':
-        io.say('  the partition is on a dock disk: Docker will not start while that disk is away')
     io.say('  the old folder is renamed %s%s and kept until: sudo isle storage docker-root finish' % (p['current'], MOVED))
     io.say('To do it, type: sudo isle storage docker-root move --expect %s' % ident)
 

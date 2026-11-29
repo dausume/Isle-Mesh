@@ -150,13 +150,12 @@ class DockerRoot(unittest.TestCase):
     def test_refusals(self):
         for rows, why in (([], 'no partition'), ([partition(self.mount), partition(self.mount)], 'more than one'),
                           ([partition(self.mount, filesystem='vfat')], 'ext4 or xfs'),
-                          ([partition(self.mount, deviceClass='flash')], 'flash'),
+                          ([partition(self.mount, deviceClass='flash')], 'must be on a fixed device'),
+                          ([partition(self.mount, deviceClass='dock')], 'this device is dock'),
                           ([partition(self.mount, mountedReadOnly=True)], 'writable'),
                           ([partition(self.mount, roleState='marker differs')], 'marker differs')):
             self.m.partitions = rows
             self.assertEqual(self.call('plan'), 1, why); self.assertIn(why, self.io.lines[-1])
-        self.m.partitions = [partition(self.mount, deviceClass='dock')]
-        self.planned(); self.assertIn('dock disk', '\n'.join(self.io.lines))
 
     def test_finish_removes_the_old_folder_only_with_its_own_plan(self):
         self.assertEqual(self.call('move', '--expect', self.planned()), 0)

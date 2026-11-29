@@ -245,6 +245,13 @@ class Assign(Case):
             assignedAt='2026-01-01T00:00:00+00:00', assignedOn='test-machine'))
         self.assertEqual(self.m.record()['partitions'], {ARCH: dict(role='package-repo', deviceSerial='S2', assignedAt='2026-01-01T00:00:00+00:00')})
 
+    def test_docker_data_only_on_a_fixed_device(self):
+        self.m.ready()                                                   # ARCH on the fixed disk, DOCK on the dock disk
+        before = self.m.records.read_bytes()
+        self.refused(self.m.call('partition', 'assign', DOCK, '--role', 'container-data'), 'must be on a fixed device')
+        self.assertEqual(self.m.records.read_bytes(), before)
+        self.assertEqual(self.m.call('partition', 'assign', ARCH, '--role', 'container-data'), 0, self.m.text())
+
     def test_again_changes_nothing(self):
         self.m.ready()
         marker, record = self.m.marker().read_bytes(), self.m.records.read_bytes()
