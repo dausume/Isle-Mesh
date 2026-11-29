@@ -28,9 +28,25 @@ def generated_deployment(path):
         return False
 
 
+DOCKER_CERTS = Path('/etc/docker/certs.d')
+
+
+def docker_trust(certs=DOCKER_CERTS, releases=None):
+    """The certs.d folders isle trust wrote (trust_targets.py names them): each holds only the isle root's ca.crt.
+    A folder with anything else in it was not written by isle, and is left."""
+    import trust_targets
+    try:
+        hosts = trust_targets.hosts('docker', *([releases] if releases else []))
+    except ValueError:
+        return []
+    return [certs/host for host in hosts
+            if (certs/host).is_dir() and sorted(p.name for p in (certs/host).iterdir()) == ['ca.crt']]
+
+
 def paths(user_homes):
     found = [Path(p) for p in ['/usr/local/share/ca-certificates/isle-root.crt',
         '/etc/polari/install-mode', '/etc/polari/offline-source', '/etc/polari/posture.json']]
+    found += docker_trust()
     for home in user_homes:
         deploy = home/'polari-isle'
         if generated_deployment(deploy): found.append(deploy)

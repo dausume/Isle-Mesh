@@ -28,6 +28,11 @@ KINDS = {
     'git': dict(servedBy='the forge (Forgejo)',
                 requires=((('program', 'docker'), ('image', 'codeberg.org/forgejo/forgejo')),)),
 }
+#: kind -> the clients that must trust the isle name serving it, beyond the system store and the browsers that take the
+#: root once.  isle trust reads this (through trust_targets.py) and keeps those clients current on every device.
+TRUST = {
+    'image-registry': ('docker',),   # Docker trusts a root per registry name, in /etc/docker/certs.d/<name>/ca.crt
+}
 #: distribution need -> (what it means, what a plan has to do for it)
 NEEDS = {
     'kept': ('used only on the machine it sits on', 'nothing'),

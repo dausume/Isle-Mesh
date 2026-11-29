@@ -175,12 +175,28 @@ def execute(args=None, ident=None):
         d.update(state='succeeded' if code==0 else 'cancelled' if code==130 else 'failed',exitCode=code,retryable=code!=0,updatedAt=now())
         d['history'].append(dict(attempt=d['attempt'],state=d['state'],at=now(),exitCode=code))
         atomic(p/'status.json',d)
+        if code==0: keep_trust(p,d)
         if code!=0:
             # The resume of any journaled operation: same id, same stored request, same journal.  On stderr, so nothing that
             # reads the two Operation lines on stdout sees a new line.
             print('To continue this operation where it stopped: sudo isle operation retry '+ident,file=sys.stderr,flush=True)
         print('Operation '+ident+': '+d['state'],flush=True)
         return code if code>=0 else 128-code
+
+def keep_trust(p, d):
+    """Every plan that succeeds ends with the device's trust stores brought to the root it consented to (isle trust
+    ensure), so no kind of plan carries trust steps of its own: whatever it installed, moved or renamed is trusted the
+    same way everywhere.  The plan's own result stands; trust that could not be kept is recorded and named, never
+    hidden.  Its words go to stderr: nothing that reads the Operation lines on stdout sees a new line."""
+    try:
+        rc=subprocess.run(['bash',str(SCRIPTS/'trust.sh'),'ensure'],stdout=sys.stderr,timeout=300).returncode
+    except (OSError,subprocess.TimeoutExpired):
+        rc=1
+    d.update(trust='consistent' if rc==0 else 'not consistent',updatedAt=now())
+    atomic(p/'status.json',d)
+    if rc!=0:
+        print('Trust is not consistent on this device after this operation; to bring it back: sudo isle trust ensure',
+              file=sys.stderr,flush=True)
 
 def stage(ident, label):
     if os.geteuid()!=0: raise PermissionError('Operation stages require root')

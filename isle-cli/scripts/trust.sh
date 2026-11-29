@@ -17,7 +17,11 @@
 #                                        the root, verify fp (interactive
 #                                        or scripted), then install
 #   isle trust update [--auto]           signed-channel refresh from
-#                                        apt.isle (timer-driven)
+#                                        apt.isle (timer-driven), then ensure
+#   isle trust ensure                    bring every store (system, Docker,
+#                                        Firefox, the caller's browser) to the
+#                                        root already consented to; writes only
+#                                        what differs. Every operation ends here.
 set -u
 CA=/etc/isle-mesh/ca/isle-root.crt
 # pkexec changes HOME/USER to root; browser trust belongs to its caller.
@@ -39,9 +43,12 @@ as_trust_user() {
 NICK="Isle Root CA"
 # Docker does not read the system store again after the daemon starts, so a root installed or rotated later
 # is not trusted for pushes and pulls until a restart. It reads certs.d/<host>/ca.crt on every connection, so
-# the root goes there for each isle name a daemon pulls images from (the registry App Store app's name).
+# the root goes there for each isle name a daemon pulls images from. Those names come from data, never from a
+# plan: every App Store app whose storage kind lists Docker in storage_kinds.TRUST (trust_targets.py).
 DOCKER_CERTS=/etc/docker/certs.d
-DOCKER_HOSTS="registry.isle"
+SYSTEM_CA=/usr/local/share/ca-certificates/isle-root.crt
+FIREFOX_CA=/etc/firefox/policies/isle-root.crt
+docker_hosts(){ python3 "$(dirname "${BASH_SOURCE[0]}")/trust_targets.py" docker | tr '\n' ' '; }
 TRUST_URL_DEFAULT="https://apt.isle/isle-root.crt"
 G="\033[0;32m"; Y="\033[1;33m"; R="\033[0;31m"; N="\033[0m"
 ok(){ echo -e "${G}[ OK ]${N} $*"; }
@@ -97,12 +104,14 @@ status() {
         ok "Firefox: current public root policy present (restart browser to load it)"
     else warn "Firefox: current root policy missing — isle trust install"; fi
     if command -v docker >/dev/null 2>&1; then
-        local host
-        for host in $DOCKER_HOSTS; do
-            cmp -s "$CA" "$DOCKER_CERTS/$host/ca.crt" \
-                && ok "Docker: current isle CA trusted for $host" \
-                || warn "Docker: current isle CA NOT trusted for $host — isle trust install"
-        done
+        local host hosts
+        if hosts=$(docker_hosts); then
+            for host in $hosts; do
+                cmp -s "$CA" "$DOCKER_CERTS/$host/ca.crt" \
+                    && ok "Docker: current isle CA trusted for $host" \
+                    || warn "Docker: current isle CA NOT trusted for $host — isle trust ensure"
+            done
+        else warn "Docker: the isle names it must trust could not be worked out"; fi
     fi
     local probe; probe=$(mktemp)
     if curl_trust "$probe" && [ -s "$probe" ]; then
@@ -129,16 +138,45 @@ do_import() {
     import_browser
 }
 
-import_docker() { # only where Docker is installed; written whole, so a rotation replaces the old root
+import_docker() { # only where Docker is installed; a stale copy is replaced whole, so a rotation replaces the old root
     command -v docker >/dev/null 2>&1 || return 0
-    local host
-    for host in $DOCKER_HOSTS; do
+    local host hosts written=""
+    hosts=$(docker_hosts) || { fail "Docker: the isle names it must trust could not be worked out"; return 1; }
+    for host in $hosts; do
+        cmp -s "$CA" "$DOCKER_CERTS/$host/ca.crt" && continue
         sudo install -d -m 755 "$DOCKER_CERTS/$host" \
             && sudo install -m 644 "$CA" "$DOCKER_CERTS/$host/ca.crt" \
             || { fail "Docker trust for $host failed"; return 1; }
+        written="$written $host"
     done
-    ok "Docker: trusted for $DOCKER_HOSTS (no daemon restart needed)"
+    [ -z "$written" ] || ok "Docker: trusted for$written (no daemon restart needed)"
     prune_docker
+}
+
+ensure() {
+    # Every plan ends here (operations.py), and so does the trust timer: each store is brought to the root this device
+    # already consented to, and only a store that differs is written. No new trust decision is ever taken here: a
+    # device that never consented is told to, and a rotated root arrives only through update (the signed-channel rule).
+    [ -f "$CA" ] || { warn "no isle root on this device: nothing to keep consistent (first join: isle trust fetch)"; return 0; }
+    [ -f "$SYSTEM_CA" ] \
+        || { warn "this device has not consented to the isle root: isle trust install"; return 0; }
+    valid_root "$CA" || { fail "Invalid, expired or non-CA trust material; refusing to spread it"; return 1; }
+    if ! cmp -s "$CA" "$SYSTEM_CA"; then
+        sudo cp "$CA" "$SYSTEM_CA" \
+            && sudo update-ca-certificates --fresh >/dev/null 2>&1 \
+            && ok "system store: brought to the current root" || { fail "system store import failed"; return 1; }
+    fi
+    if ! { [ -f "$FIREFOX_CA" ] && cmp -s "$CA" "$FIREFOX_CA"; }; then
+        sudo python3 "$(dirname "${BASH_SOURCE[0]}")/firefox_trust.py" policy || return 1
+    fi
+    import_docker || return 1
+    # A browser profile belongs to a person: only for the caller of sudo or pkexec, never root's own (timers).
+    if [ "$(id -u "$TRUST_USER")" != 0 ] && command -v certutil >/dev/null 2>&1; then
+        local browser_fp
+        browser_fp=$(as_trust_user certutil -d "$NSSDB" -L -n "$NICK" -a 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
+        [ "$browser_fp" = "$(fp_of "$CA")" ] || import_browser || return 1
+    fi
+    ok "trust consistent: every store on this device holds the current isle root"
 }
 
 prune_docker() { # a certs.d entry that holds only a ca.crt of an earlier isle root still trusts that root: remove it
@@ -215,7 +253,7 @@ update_trust() { # signed-channel rule: only over TLS the CURRENT root vouches
     local tmp; tmp=$(mktemp)
     if ! { curl_trust "$tmp" || signed_rotation "$tmp"; } || ! valid_root "$tmp"; then
         rm -f "$tmp"
-        [ "${1:-}" = "--auto" ] && exit 0   # quiet when core unreachable
+        if [ "${1:-}" = "--auto" ]; then ensure; exit $?; fi   # core unreachable: keep this device's stores consistent
         fail "could not authenticate a root using current TLS trust or the installed archive signing key"
         echo "If the isle re-keyed, re-consent explicitly: isle trust fetch --fingerprint <new fp>"
         exit 1
@@ -229,6 +267,7 @@ update_trust() { # signed-channel rule: only over TLS the CURRENT root vouches
         [ -d /etc/isle-mesh/trust-page/ca ] && sudo cp "$CA" /etc/isle-mesh/trust-page/ca/isle-root.crt
     fi
     rm -f "$tmp"
+    ensure
 }
 
 case "${1:-status}" in
@@ -244,5 +283,6 @@ case "${1:-status}" in
     cert) echo "$CA"; echo "SHA-256: $(fp_of "$CA")" ;;
     fetch) shift; fetch_root "$@" ;;
     update) update_trust "${2:-}" ;;
-    *) echo "usage: isle trust [status|browser|install [--yes]|cert|fetch [url] [--fingerprint <fp>]|update [--auto]]"; exit 1 ;;
+    ensure) ensure ;;
+    *) echo "usage: isle trust [status|browser|install [--yes]|cert|fetch [url] [--fingerprint <fp>]|update [--auto]|ensure]"; exit 1 ;;
 esac
