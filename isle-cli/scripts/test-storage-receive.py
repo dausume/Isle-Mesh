@@ -565,7 +565,8 @@ def mount_unit_checks():
     text = sm.unit_text('apt-public-repo', '/mnt/dock-ssd', '/mnt/dock-ssd/isle/datasets/apt-public-repo', 'isle-content-host', 'isle-isle-content-host')
     lines = text.splitlines()
     unit = 'mnt-dock\\x2dssd.mount'
-    for want in ('RequiresMountsFor=/mnt/dock-ssd', 'BindsTo=' + unit, 'After=' + unit,
+    for want in ('RequiresMountsFor=/mnt/dock-ssd', 'BindsTo=%s docker.service' % unit, 'After=%s docker.service' % unit,
+                 'WantedBy=multi-user.target docker.service',
                  'AssertPathExists=/mnt/dock-ssd/isle/datasets/apt-public-repo/binding.json',
                  'ExecStartPre=/usr/local/bin/isle storage check --dataset apt-public-repo',
                  'WorkingDirectory=/etc/isle-mesh/apps/isle-content-host',

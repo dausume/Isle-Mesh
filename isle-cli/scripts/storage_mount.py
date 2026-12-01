@@ -59,8 +59,10 @@ def unit_text(dataset, mountpoint, dataset_path, app, compose_project):
         '[Unit]',
         'Description=Isle storage gate and host for dataset %s (%s)' % (dataset, app),
         'RequiresMountsFor=' + mountpoint,
-        'BindsTo=' + unit,
-        'After=' + unit,
+        # Docker too: the host runs in Docker with restart "no", so it stops when Docker stops and is started again
+        # by every start of Docker (WantedBy below), its check first; else a Docker restart leaves it down.
+        'BindsTo=%s docker.service' % unit,
+        'After=%s docker.service' % unit,
         'AssertPathExists=%s/binding.json' % path,
         '',
         '[Service]',
@@ -76,7 +78,7 @@ def unit_text(dataset, mountpoint, dataset_path, app, compose_project):
         'ExecStop=/usr/bin/docker compose -p %s -f docker-compose.yml -f isle-overlay.yml stop' % compose_project,
         '',
         '[Install]',
-        'WantedBy=multi-user.target',
+        'WantedBy=multi-user.target docker.service',
         ''])
 
 

@@ -28,6 +28,8 @@ class Machine:
         self.root, self.up, self.calls, self.started = self.default, True, [], False
         self.running = ['container prf-proxy', 'service isle_backend']
         self.after_start = None                      # what runs after a start; None: the same as before
+        self.policies = {}                           # container name -> (restart policy, compose project)
+        self.units = base / 'etc/systemd/system'; self.units.mkdir(parents=True)
         self.daemon, self.drop_in, self.state = base / 'etc/docker/daemon.json', base / 'etc/drop-in.conf', base / 'state.json'
         self.partitions = []
         self.root_user, self.free_bytes = True, 10 ** 12
@@ -46,6 +48,9 @@ class Machine:
             now = self.after_start if self.started and self.after_start is not None else self.running
             return Done(0, '\n'.join(i.split(' ', 1)[1] + '\t' if i.startswith('container') else
                                      'isle_backend.1.xyz\t' + i.split(' ', 1)[1] for i in now))
+        if argv[:2] == ['docker', 'inspect']:
+            return Done(0, '\n'.join('/%s\t%s\t%s' % ((name,) + self.policies.get(name, ('unless-stopped', '')))
+                                     for name in argv[4:]))
         if argv[:2] == ['systemctl', 'stop']: self.up = False; return Done()
         if argv[:2] == ['systemctl', 'start']:
             settings = json.loads(self.daemon.read_text()) if self.daemon.exists() else {}
@@ -62,6 +67,7 @@ class Io:
         self.m, self.lines = machine, []
         self.run = machine.run
         self.daemon, self.drop_in, self.state = machine.daemon, machine.drop_in, machine.state
+        self.unit_dir = machine.units
     def free(self, path): return self.m.free_bytes
     def is_root(self): return self.m.root_user
     def sleep(self, seconds): pass
@@ -166,6 +172,19 @@ class DockerRoot(unittest.TestCase):
         self.assertEqual(self.call('finish', '--expect', ident), 0)
         self.assertFalse(Path(self.m.default + dr.MOVED).exists())
         self.assertEqual(self.call('finish'), 1); self.assertIn('no old folder', self.io.lines[-1])
+
+    def test_a_container_nothing_starts_again_stops_the_plan(self):
+        self.m.policies['prf-proxy'] = ('no', 'isle-registry')            # restart "no", like the isle's apps
+        self.assertEqual(self.call('plan'), 1); self.assertIn('nothing would start prf-proxy again', self.io.lines[-1])
+        self.assertIn('slot gate', self.io.lines[-1])
+        unit = self.m.units / 'isle-app-registry.service'
+        compose = 'ExecStart=/usr/bin/docker compose -p isle-registry -f a.yml up -d\n'
+        unit.write_text('[Unit]\n[Service]\n' + compose + '[Install]\nWantedBy=mnt-a.mount\n')
+        self.assertEqual(self.call('plan'), 1)                                 # a unit that Docker does not start
+        unit.write_text('[Unit]\n[Service]\n' + compose + '[Install]\nWantedBy=mnt-a.mount docker.service\n')
+        self.planned()                                                         # the unit follows Docker
+        self.m.policies['prf-proxy'] = ('no', 'isle-other')
+        self.assertEqual(self.call('plan'), 1)                                 # a unit for another project only
 
     def test_status_and_the_role(self):
         self.assertEqual(self.call('status'), 0)

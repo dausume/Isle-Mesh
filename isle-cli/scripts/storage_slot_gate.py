@@ -46,9 +46,10 @@ def unit_text(app, apps_dir, mounts):
         HEAD % app,
         '[Unit]',
         'Description=Isle app %s, started and stopped with the partitions of its storage slots' % app,
-        'BindsTo=' + units,
+        # Docker too: the app runs with restart "no", so it stops when Docker stops and every start of Docker starts
+        # it again (WantedBy below), its slots checked first; else a Docker restart leaves it down.
+        'BindsTo=%s docker.service' % units,
         'After=%s docker.service' % units,
-        'Wants=docker.service',
         '',
         '[Service]',
         'Type=oneshot',
@@ -60,7 +61,7 @@ def unit_text(app, apps_dir, mounts):
         'ExecStop=%s stop' % compose,
         '',
         '[Install]',
-        'WantedBy=' + units,
+        'WantedBy=%s docker.service' % units,
         ''])
 
 

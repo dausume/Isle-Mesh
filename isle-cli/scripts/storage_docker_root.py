@@ -77,6 +77,34 @@ def running(io):
     return sorted(out)
 
 
+#: restart policies with which Docker itself starts a container again when Docker starts
+COMES_BACK = ('always', 'unless-stopped')
+
+
+def unfollowed(io):
+    """The running containers nothing would start again after Docker restarts: not a swarm task, a restart policy that
+    Docker does not act on at its start, and no isle unit that names its compose project and is started by Docker
+    (WantedBy docker.service).  The isle's apps run with restart "no" on purpose and their units start them."""
+    done = _run(io, ['docker', 'ps', '--format', '{{.ID}}\t{{.Label "com.docker.swarm.service.name"}}'], timeout=30)
+    ids = [line.split('\t')[0] for line in done.stdout.splitlines() if line.strip() and not line.partition('\t')[2]]
+    if not ids: return []
+    done = _run(io, ['docker', 'inspect', '--format', '{{.Name}}\t{{.HostConfig.RestartPolicy.Name}}\t'
+                     '{{index .Config.Labels "com.docker.compose.project"}}'] + ids, timeout=30)
+    units = []
+    for path in sorted(Path(io.unit_dir).glob('isle-*.service')):
+        try: text = path.read_text(errors='replace')
+        except OSError: continue
+        wanted = [l for l in text.splitlines() if l.startswith('WantedBy=') and 'docker.service' in l.split('=', 1)[1].split()]
+        if wanted: units.append(text)
+    out = []
+    for line in done.stdout.splitlines():
+        name, policy, project = (line.split('\t') + ['', '', ''])[:3]
+        if policy in COMES_BACK: continue
+        if project and any(' -p %s ' % project in text for text in units): continue
+        out.append(name.lstrip('/'))
+    return sorted(out)
+
+
 def read_daemon(io):
     path = Path(io.daemon)
     try: text = path.read_text()
@@ -123,6 +151,12 @@ def plan(io):
         raise Refused('Docker keeps its data at %s already' % target)
     if target.startswith(current.rstrip('/') + '/') or current.startswith(target.rstrip('/') + '/'):
         raise Refused('the new folder and the old one lie inside each other')
+    lacking = unfollowed(io)
+    if lacking:
+        raise Refused('nothing would start %s again once Docker restarts (restart policy "no", and no isle unit that '
+                      'follows Docker). Give each its unit first: an App Store app with storage slots: sudo isle storage '
+                      'slot gate <app>; a dataset host: sudo isle storage units apply --dataset <dataset>; then plan again'
+                      % ', '.join(lacking))
     text, _ = read_daemon(io)
     return dict(current=current, target=target, mount=row['wholeMount'], filesystemUuid=row['filesystemUuid'],
                 deviceClass=row['deviceClass'], swarm=info['swarm'], running=running(io),

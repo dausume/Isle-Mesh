@@ -98,9 +98,8 @@ class TheUnit(Case):
             '# Written by: isle storage slot gate kicad',
             '[Unit]',
             'Description=Isle app kicad, started and stopped with the partitions of its storage slots',
-            'BindsTo=' + dock,
+            'BindsTo=%s docker.service' % dock,
             'After=%s docker.service' % dock,
-            'Wants=docker.service',
             '',
             '[Service]',
             'Type=oneshot',
@@ -111,7 +110,7 @@ class TheUnit(Case):
             'ExecStop=/usr/bin/docker compose -p isle-kicad -f docker-compose.yml -f isle-overlay.yml stop',
             '',
             '[Install]',
-            'WantedBy=' + dock])
+            'WantedBy=%s docker.service' % dock])
         self.assertTrue(self.text.endswith('\n'))
         self.assertNotIn('multi-user.target', self.text)                             # a start of the machine never waits for a disk
         self.assertNotIn(' down', self.text)                                         # a stop keeps the containers and what they hold
@@ -120,9 +119,9 @@ class TheUnit(Case):
     def test_every_partition_of_its_slots_is_named(self):
         both = '%s %s' % (mount_unit_name('/mnt/a'), mount_unit_name('/mnt/b-b'))
         lines = gate.unit_text('kicad', '/apps', ['/mnt/a', '/mnt/b-b']).splitlines()
-        self.assertIn('BindsTo=' + both, lines)
+        self.assertIn('BindsTo=%s docker.service' % both, lines)
         self.assertIn('After=%s docker.service' % both, lines)
-        self.assertIn('WantedBy=' + both, lines)
+        self.assertIn('WantedBy=%s docker.service' % both, lines)     # every start of Docker starts it again
         self.assertEqual(both.count(' '), 1)
 
     def test_the_unit_that_stops_nothing(self):
@@ -242,8 +241,8 @@ class Gating(Case):
         self.onto_the_archive()
         self.assertEqual(self.call('gate'), 0, self.m.text())
         both = ' '.join(mount_unit_name(str(folder)) for folder in sorted([self.dock, self.m.folders['archive']]))
-        self.assertIn('BindsTo=%s\n' % both, self.unit.read_text())
-        self.assertIn('WantedBy=%s\n' % both, self.unit.read_text())
+        self.assertIn('BindsTo=%s docker.service\n' % both, self.unit.read_text())
+        self.assertIn('WantedBy=%s docker.service\n' % both, self.unit.read_text())
 
     def test_an_app_that_cannot_be_gated(self):
         self.refused(self.call('gate', 'freecad'), 'the app freecad declares no storage slot, so no partition has to be there for it')

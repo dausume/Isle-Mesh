@@ -72,6 +72,10 @@ class Expected(Case):
         self.assertEqual(texts[GATE], storage_mount.unit_text(D, '/mnt/archive', '/mnt/archive/isle/datasets/' + D,
                                                               'isle-content-host', 'isle-isle-content-host'))
         self.assertEqual((texts[SERVICE], texts[TIMER]), storage_mount.sync_timer_text(D))
+        lines = texts[GATE].splitlines()                  # the host follows Docker: stops with it, every start starts it
+        self.assertIn('BindsTo=mnt-archive.mount docker.service', lines)
+        self.assertIn('After=mnt-archive.mount docker.service', lines)
+        self.assertIn('WantedBy=multi-user.target docker.service', lines)
 
     def test_incomplete_or_unsafe_binding_refused(self):
         for change in (dict(mountpoint=None), dict(hostApp=''), dict(relativePath='../x'), dict(relativePath='/'),
