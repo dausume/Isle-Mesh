@@ -156,6 +156,7 @@ class Fake(rr.Deps):
         self.update_rcs, self.status_retryable, self.install_rc = [0], True, 0
         self.status_state, self.notice_fail_until, self.instance = 'failed', 0, None
         self.modules_ok_after, self.updates_body, self.http_log = 0, None, []
+        self.apt_ok_after = 0                                  # apt.isle away until then (its device following too)
         self.modules_stuck = ()
         self.inspect_image, self.publish_rc = IMG, 0
         self.deps_rc, self.deps_published, self.deps_after, self.deps_unlisted, self.deps_wrong, self.deps_others = 0, None, 0, set(), {}, []
@@ -271,6 +272,7 @@ class Fake(rr.Deps):
         self.http_log.append((url, head))
         age = self.clock - self.t0
         if self.updates_down and url.endswith('/api/islemesh/updates'): return 0, b'no answer'
+        if url == 'https://apt.isle/InRelease': return (200, b'') if age >= self.apt_ok_after else (0, b'connection refused')
         if url.endswith('/api/islemesh/catalog/' + APP):
             sha = MSHA if age >= self.descriptor_after else OLDSHA
             return 200, json.dumps({'ok': True, 'entry': {'install_plan': {'release': {'sha256': sha, 'url': MURL}}}}).encode()
@@ -541,6 +543,11 @@ def update_apply_retries_exactly_once():
         assert rr.main(['run', str(d), '--yes'], f) == 0, f.said
         assert f.events.count('update') == 1 and f.events.count('retry') == 1
         assert any('backend modules/status' in l for l in f.said)       # it waited for the backend first
+    with tmp() as t:
+        d = make_packet(t, devices={'core1': steps}, publish=False); f = Fake(t); f.update_rcs = [1, 0]; f.apt_ok_after = 50
+        assert rr.main(['run', str(d), '--yes'], f) == 0, f.said
+        assert any('apt.isle/InRelease does not answer yet' in l for l in f.said)   # it waited for apt.isle before the retry
+        assert f.events.count('retry') == 1
     with tmp() as t:
         d = make_packet(t, devices={'core1': steps}, publish=False); f = Fake(t); f.update_rcs = [1, 1, 0]
         assert rr.main(['run', str(d), '--yes'], f) == 1

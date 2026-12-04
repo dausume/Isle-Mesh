@@ -768,9 +768,18 @@ def modules_ready(deps, api=API, module=None):
     state = row.get('status') if isinstance(row, dict) else None
     return [] if state == 'online' else ['%s does not say module %s is online yet (it says: %s)' % (api, module, state or 'nothing of it')]
 
+APT_INDEX = 'https://apt.isle/InRelease'
+
+def apt_ready(deps):
+    """apt.isle answers: an update fetches its packages and runtime images there.  The device serving it may be
+    following the same run at the same moment, its proxy briefly away while it takes the new agent (release 101,
+    econ-core: connection refused while pol-core's agent was replaced, so a retry five seconds later failed too)."""
+    status, _ = deps.http(APT_INDEX, head=True)
+    return [] if status == 200 else ['%s does not answer yet (answered %s)' % (APT_INDEX, status or 'nothing')]
+
 def retry_once(deps, name, op, why):
-    deps.say('%s; waiting for the backend, then retrying operation %s once' % (why, op[:8]))
-    poll(deps, 'retry ' + op[:8], lambda: modules_ready(deps), deps.modules_limit)
+    deps.say('%s; waiting for the backend and apt.isle, then retrying operation %s once' % (why, op[:8]))
+    poll(deps, 'retry ' + op[:8], lambda: modules_ready(deps) + apt_ready(deps), deps.modules_limit)
     code, _ = journaled(deps, [op], action='retry')
     if code: raise Refused(name, 'update apply failed again on the one retry (exit %d)' % code, op, 'failed')
 
