@@ -40,5 +40,22 @@ while [ "$i" -lt 3 ]; do
  nginx -t; nginx -s reload; i=$((i+1))
 done
 wait "$client"
+# A container that does not exist (stopped, not started yet) costs only its own name: the configuration is published,
+# nginx starts and reloads with it, that name answers 502, and every other name keeps answering.
+domain=missing.isle
+openssl req -new -newkey rsa:2048 -nodes -keyout "/etc/nginx/ssl/keys/$domain.key" -out /tmp/server.csr -subj "/CN=$domain" >/dev/null 2>&1
+printf 'subjectAltName=DNS:%s\n' "$domain" > /tmp/extensions
+openssl x509 -req -in /tmp/server.csr -CA /tmp/ca.crt -CAkey /tmp/ca.key -CAcreateserial -days 1 -extfile /tmp/extensions -out "/etc/nginx/ssl/certs/$domain.crt" >/dev/null 2>&1
+jq '.apps.missing={"domain":"missing.isle","services":[{"name":"gone","container":"isle-no-such-container-1","port":80,"protocol":"http"}]}' /tmp/registry.json >/tmp/missing.json
+sh "$G" /tmp/missing.json /etc/nginx/configs
+grep -q 'isle-no-such-container-1:80 resolve;' /etc/nginx/configs/isle-generated.conf
+nginx -s reload; sleep 1
+code() { curl --http1.1 --silent --output /dev/null --write-out '%{http_code}' --cacert /tmp/ca.crt --resolve "$1:443:127.0.0.1" --max-time 5 "https://$1/"; }
+[ "$(code missing.isle)" = 502 ]
+probe api.polari.isle; probe unrelated.isle
+nginx -s quit; sleep 1
+nginx; sleep 1                                         # a cold start with the container still missing
+[ "$(code missing.isle)" = 502 ]
+probe api.polari.isle; probe unrelated.isle
 nginx -s quit
-printf 'PASS: two trusted names, no-op stability, invalid registry/config retention, unknown/no-SNI rejection, concurrent named TLS reloads\n'
+printf 'PASS: two trusted names, no-op stability, invalid registry/config retention, unknown/no-SNI rejection, concurrent named TLS reloads, a missing container costs only its own name (reload and cold start)\n'

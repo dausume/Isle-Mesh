@@ -48,6 +48,24 @@ REGISTRY_FILE="$TEMP_DIR/registry.json"
 jq -e 'type == "object" and (.apps | type == "object")' "$REGISTRY_FILE" >/dev/null
 APPS=$(jq -r '.apps | to_entries[] | select(.value.services | type == "array" and length > 0) | .key' "$REGISTRY_FILE")
 
+# Container names are resolved while nginx runs, never only when it loads: an app whose container is missing (not yet
+# started, stopped, being moved) answers 502 alone, and every other name keeps working. With names resolved at load,
+# one missing container made the whole configuration invalid and took every name of this device down. The resolver
+# is the one this container already uses (Docker's own on a Docker network); without one, the load-time form is kept.
+RESOLVER_FILE="${RESOLV_CONF:-/etc/resolv.conf}"
+RESOLVER=$(awk '$1 == "nameserver" && $2 != "" { print $2; exit }' "$RESOLVER_FILE" 2>/dev/null || true)
+case "$RESOLVER" in
+    *:*) RESOLVER="[$RESOLVER]" ;;
+esac
+if [ -n "$RESOLVER" ]; then
+    cat > "$TEMP_DIR/00-isle-resolver.conf" <<EOF
+# Containers are looked up while running (resolve), so one missing container affects only its own name
+resolver $RESOLVER valid=10s ipv6=off;
+EOF
+else
+    echo "Warning: no nameserver in $RESOLVER_FILE; container names are resolved at load, so one missing container stops the proxy"
+fi
+
 APP_COUNT=$(echo "$APPS" | wc -l)
 echo "Generating configs for $APP_COUNT app(s)..."
 
@@ -141,8 +159,9 @@ EOF
         cat >> "$CONFIG_FILE" <<EOF
 
 # Service: $SVC_NAME
-upstream ${SAFE_UPSTREAM}_backend {
-    server ${SVC_CONTAINER}:${SVC_PORT};
+upstream ${SAFE_UPSTREAM}_backend {${RESOLVER:+
+    zone ${SAFE_UPSTREAM}_backend 64k;}
+    server ${SVC_CONTAINER}:${SVC_PORT}${RESOLVER:+ resolve};
     keepalive 32;
 }
 
