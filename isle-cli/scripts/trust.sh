@@ -22,6 +22,9 @@
 #                                        Firefox, the caller's browser) to the
 #                                        root already consented to; writes only
 #                                        what differs. Every operation ends here.
+#   isle trust retired                   the roots of isles wiped on this device
+#                                        (never trusted again) and any store
+#                                        still holding one
 set -u
 CA=/etc/isle-mesh/ca/isle-root.crt
 # pkexec changes HOME/USER to root; browser trust belongs to its caller.
@@ -120,7 +123,16 @@ status() {
     rm -f "$probe"
 }
 
+RETIRED_ROOTS=${ISLE_RETIRED_ROOTS:-/var/lib/isle-retired-roots/roots}
+# The root of an isle wiped on this device is never trusted here again (retired_roots.py), whatever path offers it.
+retired_root(){
+    local fp; fp=$(fp_of "$1" 2>/dev/null | tr -d ': ' | tr '[:lower:]' '[:upper:]')
+    [ -n "$fp" ] && [ -f "$RETIRED_ROOTS" ] && grep -qxF "$fp" "$RETIRED_ROOTS"
+}
 valid_root(){
+    if retired_root "$1"; then
+        fail "this root belongs to an isle wiped on this device; it is never trusted here again"; return 1
+    fi
     openssl x509 -in "$1" -noout -checkend 0 >/dev/null 2>&1 \
       && openssl x509 -in "$1" -noout -text | grep -q 'CA:TRUE'
 }
@@ -284,5 +296,8 @@ case "${1:-status}" in
     fetch) shift; fetch_root "$@" ;;
     update) update_trust "${2:-}" ;;
     ensure) ensure ;;
-    *) echo "usage: isle trust [status|browser|install [--yes]|cert|fetch [url] [--fingerprint <fp>]|update [--auto]|ensure]"; exit 1 ;;
+    retired) # the roots of isles wiped here, and every store that still holds one (read-only)
+        python3 "$(dirname "${BASH_SOURCE[0]}")/retired_roots.py" list
+        python3 "$(dirname "${BASH_SOURCE[0]}")/retired_roots.py" stores ;;
+    *) echo "usage: isle trust [status|browser|install [--yes]|cert|fetch [url] [--fingerprint <fp>]|update [--auto]|ensure|retired]"; exit 1 ;;
 esac

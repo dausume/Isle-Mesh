@@ -44,6 +44,14 @@ require_signing() {
 
 init_ca() {
     local CAD=/etc/isle-mesh/ca
+    # A root left behind by a wiped isle is never adopted: a fresh isle mints its own.
+    if sudo test -f "$CAD/isle-root.crt" && sudo test -f /var/lib/isle-retired-roots/roots \
+       && sudo grep -qxF "$(sudo openssl x509 -in "$CAD/isle-root.crt" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':')" \
+            /var/lib/isle-retired-roots/roots; then
+        fail "$CAD holds the root of an isle wiped on this device; it is never used again"
+        fail "the wipe was not finished: sudo isle uninstall --everything"
+        return 1
+    fi
     if sudo test -f "$CAD/isle-root.crt" && sudo test -f "$SIGN/intermediate_ca_key"; then
         ok "isle CA already present ($CAD/isle-root.crt) — nothing to do"
         return 0

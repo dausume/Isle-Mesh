@@ -17,11 +17,12 @@
 #   isle uninstall              Remove the app (if present) AND the CLI tool
 #   isle uninstall --cli-only   Remove only the CLI tool
 #   isle uninstall --app-only   Remove only the desktop app
-#   isle uninstall --everything THE FULL WIPE: backup → destroy --purge →
-#                               network handback → volumes (backup-then-
-#                               delete) → apt purge of every isle package
-#                               → verify. Identical steps via terminal,
-#                               desktop (apt), or the store UI (polkit).
+#   isle uninstall --everything THE WIPE: notice + warning → device-backup
+#                               (only on a backup partition) → retire the
+#                               root → shred keys → destroy --purge →
+#                               network handback → delete volumes → trust
+#                               removed by fingerprint → apt purge → verify.
+#                               The next isle here is fresh (new root).
 #   isle uninstall --verify     Zero-footprint sweep (read-only)
 #   isle uninstall --force      Skip the confirmation prompt
 #   isle uninstall --help
@@ -50,7 +51,7 @@ for arg in "$@"; do
         --verify) VERIFY=true ;;
         --force|-f) FORCE=true ;;
         --help|-h|help)
-            sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0 ;;
         *) log_error "Unknown option: $arg (try 'isle uninstall --help')"; exit 1 ;;
     esac
@@ -214,18 +215,34 @@ verify_zero() {
     return $bad
 }
 
+RETIRED_HELPER="$SCRIPTS_DIR/retired_roots.py"
+BACKUP_HELPER="$SCRIPTS_DIR/device_backup.py"
+
+# THE WIPE: this device leaves its isle for good, and the next isle here is a fresh one - modules only, new certificates.
+# What survives is the device-backup (same isle: same root, keys, certificates and Docker volumes), and only on a
+# partition with the role backup. Nothing else is archived: no copy of /etc/isle-mesh, no copy of a volume, no key.
 uninstall_everything() {
-    echo -e "${BOLD}${BLUE}Full uninstall — mesh runtime, network handback, data, packages${NC}"
+    echo -e "${BOLD}${RED}THE WIPE - this device leaves its isle; the next isle here is a fresh one${NC}"
     echo "Steps (identical via terminal, desktop, or the store UI's polkit):"
-    echo "  1. backup   /etc/isle-mesh + data volumes → /var/backups/isle-mesh-purge-<date>"
-    echo "  2. destroy  --purge --force   (apps, agent, router, config footprint)"
-    echo "  3. network-handback           (wifi ownership, stale leases, split-DNS)"
-    echo "  4. volumes  backup-then-delete"
-    echo "  5. packages apt purge: $DEB_FAMILY + isle-app-*"
-    echo "  6. verify   zero-footprint sweep"
+    echo "  1. device-backup  as the notice below says (the only copy of this isle that is kept)"
+    echo "  2. retire root    this isle's root is never trusted on this device again"
+    echo "  3. shred keys     every private key of this isle on this device"
+    echo "  4. destroy        --purge --force (apps, agent, router, config footprint)"
+    echo "  5. network        handback (wifi ownership, stale leases, split-DNS)"
+    echo "  6. volumes        the isle's Docker volumes are deleted"
+    echo "  7. trust          the retired root is removed from every store, by fingerprint"
+    echo "  8. packages       apt purge: $DEB_FAMILY + isle-app-*"
+    echo "  9. verify         zero-footprint sweep, and no store trusts the retired root"
     echo -e "${YELLOW}Code checkouts are NEVER touched. Third-party systems (odoo) are spared.${NC}"
+    echo ""
+    echo -e "${BOLD}Where the backup goes:${NC}"
+    python3 "$BACKUP_HELPER" plan --for-wipe \
+        || { log_error "the backup notice could not be worked out; nothing was touched"; exit 1; }
+    echo ""
+    echo -e "${RED}${BOLD}WARNING:${NC}${RED} everything of this isle on this device not in the backup above is gone for good,"
+    echo -e "and nobody (you included) can use this isle's keys or certificates on the new isle.${NC}"
     if [ "$FORCE" = false ]; then
-        read -p "Proceed with the FULL uninstall? (yes/no): " CONFIRM
+        read -p "Proceed with the WIPE? (yes/no): " CONFIRM
         [ "$CONFIRM" = "yes" ] || { echo "Cancelled."; exit 0; }
     fi
 
@@ -249,35 +266,51 @@ uninstall_everything() {
             read -p "Type exactly 'delete the isle' to continue: " PHRASE
             [ "$PHRASE" = "delete the isle" ] || { echo "Cancelled — nothing was touched."; exit 0; }
         fi
-        esc bash "$SCRIPTS_DIR/watch.sh" broadcast-ending || true
     fi
 
-    local failed=0
-    local BK="/var/backups/isle-mesh-purge-$(date +%Y%m%d-%H%M%S)"
-    esc install -d -m 700 "$BK" || { log_error "cannot create backup directory"; exit 1; }
-    if [ -d /etc/isle-mesh ]; then
-        esc tar czf "$BK/etc-isle-mesh.tgz" -C /etc isle-mesh \
-            || { log_error "configuration backup failed; nothing removed"; exit 1; }
+    # 1. the device-backup, before anything is removed; a failure stops the wipe with nothing touched
+    log_step "1. device-backup"
+    esc python3 "$BACKUP_HELPER" create --yes --for-wipe \
+        || { log_error "the device-backup failed; nothing was removed"; exit 1; }
+
+    # 2. retire every root this device trusts for this isle
+    log_step "2. retire this isle's root"
+    local roots=()
+    for c in /etc/isle-mesh/ca/isle-root.crt /usr/local/share/ca-certificates/isle-root.crt; do
+        [ -f "$c" ] && roots+=("$c")
+    done
+    if [ "${#roots[@]}" -gt 0 ]; then
+        esc python3 "$RETIRED_HELPER" retire "${roots[@]}" \
+            || { log_error "the root could not be retired; nothing was removed"; exit 1; }
+    else
+        log_warning "no isle root on this device to retire"
     fi
-    # Package removal deletes its scripts. Retain the final DNS handback in
-    # the protected backup directory so maintainer hooks cannot strand DNS.
+    is_isle_core && { esc bash "$SCRIPTS_DIR/watch.sh" broadcast-ending || true; }
+
+    # The recovery tools outlive the packages here; they hold no key and no data.
+    local failed=0
+    local BK="/var/backups/isle-mesh-wipe-$(date +%Y%m%d-%H%M%S)"
+    esc install -d -m 700 "$BK" || { log_error "cannot create the recovery-tools folder"; exit 1; }
+    # Package removal deletes its scripts. Retain the final DNS handback
+    # so maintainer hooks cannot strand DNS.
     esc cp "$SCRIPTS_DIR/network-handback.sh" "$BK/network-handback.sh" \
         || { log_error "cannot retain final network handback"; exit 1; }
     esc cp "$RESIDUE_HELPER" "$BK/uninstall-residue.py" || exit 1
-    RESIDUE_HELPER="$BK/uninstall-residue.py"
-    log_success "backup dir: $BK"
+    esc cp "$RETIRED_HELPER" "$SCRIPTS_DIR/firefox_trust.py" "$SCRIPTS_DIR/operations.py" "$BK/" || exit 1
+    RESIDUE_HELPER="$BK/uninstall-residue.py"; RETIRED_HELPER="$BK/retired_roots.py"
 
+    # 3. keys: overwritten and removed before the purge deletes the folder
+    log_step "3. shred this isle's private keys"
+    esc python3 "$RETIRED_HELPER" shred /etc/isle-mesh || failed=1
+
+    log_step "4-5. destroy + network handback"
     esc bash "$SCRIPTS_DIR/destroy.sh" --purge --force || failed=1
     esc bash "$SCRIPTS_DIR/network-handback.sh" || failed=1
 
+    log_step "6. the isle's Docker volumes"
     for v in $(docker volume ls --format '{{.Name}}' 2>/dev/null | grep -E "$ISLE_VOL_RE"); do
-        if docker run --rm -v "$v":/v:ro -v "$BK":/b alpine tar czf "/b/$v.tgz" -C /v .; then
-            docker volume rm "$v" >/dev/null 2>&1 \
-                && log_success "volume $v backed up + removed" || failed=1
-        else
-            log_error "volume backup failed: $v (volume preserved)"
-            failed=1
-        fi
+        docker volume rm "$v" >/dev/null 2>&1 && log_success "volume $v deleted" \
+            || { log_error "volume $v could not be deleted (in use?)"; failed=1; }
     done
 
     # packages LAST — this script may delete itself out from under bash,
@@ -285,14 +318,19 @@ uninstall_everything() {
     # includes every launcher (isle-app-*) AND every polari module/
     # engine deb (polari-module-*) installed via apt-on-mesh.
     if [ "$failed" != 0 ]; then
-        log_error "Uninstall INCOMPLETE before package removal; tooling retained for recovery. Backups: $BK"
+        log_error "Wipe INCOMPLETE before package removal; tooling retained for recovery ($BK)"
         exit 1
     fi
+    log_step "7. trust"
     esc python3 "$RESIDUE_HELPER" --cleanup "$BK" || {
         log_error "Runtime/trust cleanup incomplete; keeping installed recovery tools"; exit 1;
     }
+    esc python3 "$RETIRED_HELPER" stores --remove || {
+        log_error "a store still trusts the retired root (above); keeping installed recovery tools"; exit 1;
+    }
     # Package removal deletes the dispatch working directory.
     cd / || exit 1
+    log_step "8. packages"
     local packages=()
     mapfile -t packages < <(installed_isle_packages)
     if [ "${#packages[@]}" -gt 0 ]; then
@@ -305,12 +343,13 @@ uninstall_everything() {
     fi
     esc bash "$BK/network-handback.sh" || failed=1
     verify_zero || failed=1
+    esc python3 "$RETIRED_HELPER" stores || failed=1
     echo ""
     if [ "$failed" != 0 ]; then
-        log_error "Full uninstall INCOMPLETE. See failures above. Backups: $BK"
+        log_error "Wipe INCOMPLETE. See failures above. Recovery tools: $BK"
         exit 1
     fi
-    log_success "Full uninstall complete. Backups: $BK"
+    log_success "Wipe complete. The next isle on this device is a fresh one; the old root is never trusted here again."
     exit 0
 }
 

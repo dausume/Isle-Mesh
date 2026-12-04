@@ -107,6 +107,9 @@ if [ "$(norm "$GOT")" != "$(norm "$FP")" ]; then
     die "CA FINGERPRINT MISMATCH — refusing to trust. Verify the fingerprint with the isle's operator."
 fi
 openssl x509 -in "$TMP" -noout -checkend 0 >/dev/null && openssl x509 -in "$TMP" -noout -text | grep -q "CA:TRUE" || die "Invalid or expired CA"
+if [ -f /var/lib/isle-retired-roots/roots ] && grep -qxF "$(norm "$GOT")" /var/lib/isle-retired-roots/roots; then
+    die "this root belongs to an isle wiped on this device; it is never trusted here again. A new isle has its own root."
+fi
 ok "fingerprint matches — trusting this isle"
 mkdir -p /etc/isle-mesh/ca /usr/local/share/ca-certificates
 # install -m: a plain cp of the mktemp file keeps mode 600 —
