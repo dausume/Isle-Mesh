@@ -22,6 +22,9 @@
 #   device health <serial>: root; reads the disk's own health report (smartctl) and keeps the result in those records;
 #   docker-root status|plan (read-only) | move|finish --expect <plan-id> (root): where this machine's Docker keeps its
 #     data; move puts it on the partition with the role container-data (storage_docker_root.py).
+#   drive list | survey [--isle] (read-only): each drive's link (SATA, USB, PCIe) and its ceiling in MB/s, drives that share one
+#     USB connection, measured speeds, every partition and Docker volume, network links, totals in TB (storage_profile.py);
+#   drive measure <drive>|--all [--seconds N]: root; reads the raw drive (never writes) and keeps the speeds in drive-profiles.json.
 #   units apply --dataset D: root, journaled (rewrites the dataset's systemd units on the hosting device).
 #   units prove --dataset D: root; starts the sync unit now (the sync it starts is the journaled operation).
 #   (reconcile.sh runs storage_units.py after-update itself; it is not a verb here.)
@@ -52,6 +55,8 @@ case "$verb" in
         fi
         case "${2:-}" in check|prove) ;; *) echo "Usage: isle storage units check [--dataset D] | apply --dataset D [--overrides keep|remove] | prove --dataset D" >&2; exit 1 ;; esac
         shift; exec python3 "$here/storage_units.py" "$@" ;;
+    drive|survey)  # how fast each drive streams through its link (measure: root, reads only), and everything kept where
+        exec python3 "$here/storage_profile.py" "$@" ;;
     device|partition|role|kind|need|association|slot|docker-root)  # what this machine has, by serial and by filesystem identifier, the role of each
         # partition, and the fixed lists a role points at (kind of storage, distribution need, association)
         exec python3 "$here/storage_roles.py" "$@" ;;
