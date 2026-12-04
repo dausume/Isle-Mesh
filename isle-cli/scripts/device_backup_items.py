@@ -94,6 +94,24 @@ def _instance(deps, instance, container, api, resolve, fallback_volume):
     return _volume_row(name, instance, path, running, container, api, resolve), None
 
 
+def _docker_volume(deps, volume):
+    """Any other named volume of this machine (a swarm stack's database, the forge): (item or None, why not).  The
+    containers that use it are paused while it is copied (device_backup.take), so the copy is one moment of it."""
+    found = _inspect(deps, 'volume', volume)
+    if found is None:
+        return None, 'Docker did not describe it'
+    path = found.get('Mountpoint')
+    if found.get('Driver') != 'local' or not isinstance(path, str) or not os.path.isabs(path):
+        return None, 'not a local Docker volume'
+    return dict(name='volume-' + volume, kind='docker-volume', volume=volume, source=path, exclude=[], leftOut=[]), None
+
+
+def users(deps, volume):
+    """The ids of the running containers that use a volume, or None when Docker did not answer."""
+    code, out = deps.docker(['ps', '--quiet', '--no-trunc', '--filter', 'volume=' + volume])
+    return out.split() if code == 0 else None
+
+
 def instances(deps):
     """(items, not covered) for the Polari instances the isle CLI deployed on this machine."""
     rows, missing = [], []
@@ -137,9 +155,9 @@ def listing(deps):
     else:
         covered = {item['volume'] for item in polari}
         for volume in sorted(set(out.split()) - covered):
-            if not ANONYMOUS.match(volume):
-                missing.append(dict(name='volume ' + volume, why='a named Docker volume that no isle-deployed Polari instance '
-                                                                 'on this machine uses; nothing declares it to the isle CLI'))
+            if ANONYMOUS.match(volume): continue        # made for one container and dropped with it: not data a device keeps
+            item, why = _docker_volume(deps, volume)
+            items.append(item) if item else missing.append(dict(name='volume ' + volume, why=why))
     for item in items:
         item['sizeBytes'], item['unread'] = measure(item['source'], item['exclude'])
     return items, missing

@@ -82,7 +82,7 @@ class World(fx.World):
     def operation_dir(self): return str(self.journal)
 
     def docker(self, args, timeout=60):
-        if args[:1] == ['ps']:
+        if args[:1] == ['ps'] and '--quiet' not in args:       # the device-backup's own question goes to the base machine
             assert args[:4] == ['ps', '--all', '--no-trunc', '--filter'] and args[5:] == ['--format', '{{.Names}}\t{{.State}}'], args
             key, _, volume = args[4].partition('=')
             assert key == 'volume' and volume, args

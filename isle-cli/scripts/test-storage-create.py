@@ -657,8 +657,8 @@ class TheRealTools(Case):
         marker = self.marker()
         self.assertEqual((marker['kind'], marker['filesystemUuid'], marker['deviceSerial'], sr.roles_of(marker)), ('isle.storage.partition', made, 'S3', ['registry', 'assets']))
         listing = subprocess.run(['debugfs', '-R', 'ls -l /', str(self.files['partition'])], capture_output=True, text=True, check=True).stdout
-        self.assertRegex(listing, r'\s40755 \(2\)\s+\d+\s+\d+\s+\d+ \S+ \S+ \.\s')              # the root folder can be entered by anyone
-        self.assertRegex(listing, r'\s100644 \(1\)\s+\d+\s+\d+\s+\d+ \S+ \S+ isle-partition\.json')
+        self.assertRegex(listing, r'\s40755 \(2\)\s+\d+\s+\d+\s+\d+\s+\S+ \S+ \.\s')              # the root folder can be entered by anyone
+        self.assertRegex(listing, r'\s100644 \(1\)\s+\d+\s+\d+\s+\d+\s+\S+ \S+ isle-partition\.json')
 
     def test_a_filesystem_that_the_report_did_not_show_is_found_by_the_probe(self):
         subprocess.run(['mkfs.ext4', '-q', str(self.files['partition'])], check=True, stdin=subprocess.DEVNULL, capture_output=True)

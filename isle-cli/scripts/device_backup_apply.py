@@ -218,6 +218,9 @@ def targets(deps, core, folder, doc, names):
     for name in chosen:
         if name not in rows:
             raise core.Refused('device-backup %s holds no item %s. It holds: %s' % (doc['id'], name, ', '.join(sorted(rows))))
+        if rows[name].get('kind') == 'docker-volume':
+            raise core.Refused('%s is a Docker volume of this machine. Putting one back is not built yet; the drill checks it, '
+                               'and the data of an instance can be put back' % name)
         if rows[name].get('kind') != 'polari-volume':
             raise core.Refused('%s is one of the isle\'s own folders. Putting those back is not built: it needs every isle '
                                'service of the machine stopped. The data of an instance can be put back' % name)

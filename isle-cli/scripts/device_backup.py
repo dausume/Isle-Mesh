@@ -3,8 +3,13 @@
 
 A device-backup is one folder <home>/<device>/<id>/ with one archive per item and device-backup.json.
 
-  isle backup plan [--json]          read-only: what one would hold, what is left out and why, where it would go
-  sudo isle backup create --yes      journaled: write one, re-read every file, then keep two (release, long-term)
+  isle backup plan [--json] [--for-wipe]
+                                     read-only: what one would hold, what is left out and why, where it would go, and
+                                     which one it replaces (--for-wipe: as the wipe of this isle would take it)
+  sudo isle backup create --yes [--for-wipe]
+                                     journaled: write one, re-read every file, then the slot rule below
+  sudo isle backup keep <id> | sudo isle backup unkeep <id>
+                                     keep one: no device-backup replaces it until it is unkept
   sudo isle backup list [--json]     the device-backups of this machine: slot, time, complete or not
   sudo isle backup verify <id>       re-read every file of one against its device-backup.json
   sudo isle backup release-hold      lower a write gate that an interrupted device-backup left up
@@ -24,10 +29,16 @@ A device-backup is one folder <home>/<device>/<id>/ with one archive per item an
                                      does the same before anything else)
 
 Home: the partition this machine records with the role `backup` (isle storage partition list).  A machine that
-records no such partition keeps them in its state folder.
-Two are kept per device.  `release` is the newest.  When a new one is complete, the previous one becomes
-`long-term` if the long-term one is 7 days old or older (or there is none); otherwise the previous one is deleted.
-Nothing is encrypted, nothing is sent anywhere, and nothing is deleted before the new one has been re-read.
+records no such partition keeps them in its state folder; a wipe takes none there (the wipe removes that folder).
+Slots: how many fit in the home (its free space, and the space of the ones that may be replaced).
+  none   no device-backup is taken (a release's is refused; a wipe's is said and skipped).
+  one    the new one replaces the one there.  A wipe's one is kept for a week of the new isle, then replaced.
+  two+   `release` is the newest.  When a new one is complete, the previous one becomes `long-term` if the long-term
+         one is 7 days old or older (or there is none); otherwise the previous one is deleted.  A wipe's one replaces
+         the release one only, and the long-term one's week starts again from the wipe.
+A kept one (isle backup keep) is never replaced and counts in no slot.  Nothing is encrypted, nothing is sent
+anywhere, and nothing is deleted before the new one has been re-read, unless there is room only once it is gone.
+Every named Docker volume is taken: the containers that use it are paused while it is copied.
 Also a step of `isle release run` (step kind "backup").
 Exit codes: 0 done, 1 refused or failed, 2 usage.
 """
@@ -49,7 +60,8 @@ LONG_TERM_AGE = timedelta(days=7)
 ID = re.compile(r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\Z')
 MiB = 1024 * 1024
 PACKAGES = ('isle-mesh-cli', 'isle-app-store', 'polari-complete-offline')
-USAGE = 'Usage: isle backup plan [--json] | sudo isle backup create --yes | sudo isle backup list [--json]\n' \
+USAGE = 'Usage: isle backup plan [--json] [--for-wipe] | sudo isle backup create --yes [--for-wipe] | sudo isle backup list [--json]\n' \
+        '       sudo isle backup keep <id> | sudo isle backup unkeep <id>\n' \
         '       sudo isle backup verify <id> | sudo isle backup release-hold | sudo isle backup restore <id> --drill\n' \
         '       sudo isle backup restore <id> --apply [--yes] [--item <name>]... | sudo isle backup before list [--json]\n' \
         '       sudo isle backup before drop <item> --yes | sudo isle backup before undo --yes'
@@ -209,18 +221,76 @@ def reread(folder, manifest):
     return wrong
 
 
+def protected(doc, now):
+    """Kept by `isle backup keep`, or held by a wipe until its week is over: never replaced, never counted in a slot."""
+    until = _when(doc.get('heldUntil'))
+    return doc.get('kept') is True or (until is not None and now < until)
+
+
+def _age_from(doc):
+    """The long-term one's week counts from when it was made, or from the wipe that started a new isle after it."""
+    return max(t for t in (_when(doc['createdAt']), _when(doc.get('clockFrom'))) if t is not None)
+
+
 def rotation(rows, now):
-    """The two-slot rule.  rows: the complete manifests older than the new one.  Returns (the id that becomes the
-    long-term one or None, the ids to delete)."""
+    """The two-slot rule.  rows: the complete manifests older than the new one, protected ones left out.  Returns
+    (the id that becomes the long-term one or None, the ids to delete)."""
     by_time = lambda doc: _when(doc['createdAt'])
     releases = sorted((doc for doc in rows if doc['slot'] == 'release'), key=by_time)
     long_terms = sorted((doc for doc in rows if doc['slot'] == 'long-term'), key=by_time)
     delete = [doc['id'] for doc in releases[:-1] + long_terms[:-1]]
     previous, current = (releases[-1] if releases else None), (long_terms[-1] if long_terms else None)
     if previous is None: return None, delete
-    if current is None or now - by_time(current) >= LONG_TERM_AGE:
+    if current is None or now - _age_from(current) >= LONG_TERM_AGE:
         return previous['id'], delete + ([current['id']] if current else [])
     return None, delete + [previous['id']]
+
+
+def _size(doc):
+    return sum(item.get('sizeBytes') or 0 for item in doc['items'])
+
+
+def room(deps, rows, need, free, now):
+    """How many device-backups of this size fit in the home: its free space and the space of the ones that may be
+    replaced (protected ones stay).  0: none fits; 1: the only slot; 2 or more: the release and long-term slots."""
+    reclaim = sum(_size(doc) for doc in rows if not protected(doc, now))
+    return int((free + reclaim) // (need + deps.reserve)) if need + deps.reserve > 0 else 0
+
+
+def notice(deps, for_wipe=False):
+    """Where a device-backup would go now, in words and as data: {kind: partition|local|none|no-space|held, ...}.
+    A wipe never takes one into the machine's own state folder: the wipe removes it."""
+    where, device = home(deps), deps.device()
+    listing, not_covered = items_module.listing(deps)
+    need = sum(item['sizeBytes'] for item in listing)
+    base = Path(where['path']) / device
+    rows = _held_or_none(base, device)
+    docs = [doc for _, doc, state in rows or [] if state == 'complete']
+    present = next((p for p in (base, *base.parents) if p.exists()), None)
+    try: free = deps.free(present) if present else 0
+    except OSError: free = 0
+    now = deps.now()
+    out = dict(home=where, sizeBytes=need, freeBytes=free, readable=rows is not None, notCovered=not_covered,
+               protected=[dict(id=d['id'], kept=d.get('kept') is True, heldUntil=d.get('heldUntil')) for d in docs if protected(d, now)])
+    if for_wipe and where['kind'] == 'local':
+        return dict(out, kind='none', slots=0, words='NO BACKUP: this machine has no partition with the role backup, so '
+                    'the wipe takes no device-backup and nothing of this isle remains on it.')
+    out['slots'] = slots = room(deps, docs, need, free, now)
+    if slots == 0:
+        held = out['protected']
+        return dict(out, kind='held' if held else 'no-space', words=(
+            'NO BACKUP: the home %s has room for none: %d MiB are needed, %d MiB are free%s.' % (
+                where['path'], (need + deps.reserve) // MiB + 1, free // MiB,
+                ', and %s kept there (sudo isle backup unkeep <id> to let it be replaced)' % ', '.join(h['id'] for h in held) if held else '')))
+    if slots == 1:
+        what = 'the only slot: the one there now (%s) is replaced' % ', '.join(d['id'] for d in docs if not protected(d, now)) \
+            if any(not protected(d, now) for d in docs) else 'the only slot, empty now'
+        tail = ('; it is kept for a week of the new isle, then the new isle\'s first device-backup replaces it unless you '
+                'type: sudo isle backup keep <id>') if for_wipe else ''
+        return dict(out, kind=where['kind'], words='Device-backup of %d MiB to %s, %s%s.' % (need // MiB + 1, where['path'], what, tail))
+    tail = ('; the long-term one stays, and its week starts again from the wipe' if for_wipe else '')
+    return dict(out, kind=where['kind'], words='Device-backup of %d MiB to %s (room for %d), in the release slot%s.' % (
+        need // MiB + 1, where['path'], slots, tail))
 
 
 # ---------------------------------------------------------------- create
@@ -229,21 +299,42 @@ def take(deps, item, folder, number, move):
     """Copy one item into the folder.  Returns its manifest row; `error` in it means it was not taken."""
     name = '%02d-%s.tar.gz' % (number, item['name'])
     row = dict(name=item['name'], kind=item['kind'], file=name, leftOut=item['leftOut'],
-               source=item['volume'] if item['kind'] == 'polari-volume' else item['source'])
+               source=item['volume'] if item['kind'] in ('polari-volume', 'docker-volume') else item['source'])
     gate = Gate(deps, item) if item['kind'] == 'polari-volume' and item['running'] else None
+    paused = []
     try:
         if gate:
             row['hold'] = gate.raise_and_wait(move)
+        if item['kind'] == 'docker-volume':
+            using = items_module.users(deps, item['volume'])
+            if using is None: raise ItemFailed('Docker did not say which containers use volume %s' % item['volume'])
+            for container in using:
+                paused.append(container)
+                _note_paused(deps, paused)      # before the pause: release-hold finds it even when this run dies
+                if deps.docker(['pause', container])[0] != 0:
+                    paused.pop(); _note_paused(deps, paused)
+                    raise ItemFailed('a container that uses volume %s could not be paused' % item['volume'])
+            row['paused'] = len(paused)
         row['method'] = ('archive of the volume behind the write gate' if gate else 'archive of the volume; the instance was not running'
-                         if item['kind'] == 'polari-volume' else 'archive of the folder')
+                         if item['kind'] == 'polari-volume' else
+                         'archive of the volume; %d container%s using it paused while it was copied' % (len(paused), '' if len(paused) == 1 else 's')
+                         if paused else 'archive of the volume; no running container uses it'
+                         if item['kind'] == 'docker-volume' else 'archive of the folder')
         row['sizeBytes'], row['sha256'], row['changedWhileRead'] = deps.archive(item['source'], item['exclude'], folder / name)
         if gate and row['changedWhileRead']:
             raise ItemFailed('a file of instance %s changed while it was copied behind the write gate' % item['instance'])
+        if paused and row['changedWhileRead']:
+            raise ItemFailed('a file of volume %s changed while its containers were paused' % item['volume'])
     except ItemFailed as exc:
         row['error'] = str(exc)
     except OSError as exc:
         row['error'] = 'could not be written (%s)' % (exc.strerror or exc)
     finally:
+        left = [container for container in paused if deps.docker(['unpause', container])[0] != 0]
+        _note_paused(deps, left)    # whatever happened above, no container is left paused without a record of it
+        if left:
+            row['error'] = '%s %d container%s stayed paused. Start them again with: sudo isle backup release-hold' % (
+                row.get('error') or 'Copied, and', len(left), '' if len(left) == 1 else 's')
         if gate:        # whatever happened above, the instance must not be left unable to write
             try:
                 gate.lower_if(move)
@@ -253,19 +344,42 @@ def take(deps, item, folder, number, move):
     return row
 
 
+def _paused_file(deps):
+    return Path(deps.lock_file).with_name('device-backup-paused.json')
+
+
+def _note_paused(deps, containers):
+    path = _paused_file(deps)
+    if containers:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        operations.atomic(path, dict(containers=list(containers)), 0o600)
+    else:
+        path.unlink(missing_ok=True)
+
+
 def _write(folder, manifest):
     operations.atomic(Path(folder) / MANIFEST, manifest, 0o600)
 
 
+def _remove(deps, base, device, ids, why):
+    for other, doc, state in held(base, device):
+        if state == 'complete' and doc['id'] in ids:
+            shutil.rmtree(other)
+            deps.say('Deleted %s (%s)%s.' % (doc['id'], doc['slot'], why))
+
+
 def create(deps, argv):
-    if argv != ['--yes']:
+    if argv not in (['--yes'], ['--yes', '--for-wipe']):
         deps.say(USAGE); return 2
+    for_wipe = '--for-wipe' in argv
     if not deps.is_root():
         raise Refused('this writes a device-backup. Type: sudo isle backup create --yes')
     now, operation = deps.now(), deps.operation()
     if not operation:       # the journal holds the lock that makes this the only device-backup running on this machine
         raise Refused('a device-backup is taken through the operation journal. Type: sudo isle backup create --yes')
     where, device = home(deps), deps.device()
+    if for_wipe and where['kind'] == 'local':
+        deps.say(notice(deps, True)['words']); return 0
     listing, not_covered = items_module.listing(deps)
     need = sum(item['sizeBytes'] for item in listing)
     base = Path(where['path']) / device
@@ -273,10 +387,26 @@ def create(deps, argv):
         if state == 'incomplete':       # left by an interrupted run; never offered for anything
             shutil.rmtree(folder)
             deps.say('Removed the incomplete device-backup %s.' % folder.name)
+    docs = [doc for _, doc, state in held(base, device) if state == 'complete']
     free = deps.free(next(p for p in (base, *base.parents) if p.exists()))
-    if free < 2 * need + deps.reserve:
-        raise Refused('the home of the device-backups (%s) has %d MiB free, and %d MiB are needed (twice what is copied, and %d MiB kept free)'
-                      % (where['path'], free // MiB, (2 * need + deps.reserve) // MiB + 1, deps.reserve // MiB))
+    slots = room(deps, docs, need, free, now)
+    loose = [doc for doc in docs if not protected(doc, now)]
+    if slots == 0:
+        kept = [doc['id'] for doc in docs if protected(doc, now)]
+        if kept or for_wipe:            # the rule says none is taken now; said, and not a failure
+            deps.say(notice(deps, for_wipe)['words']); deps.say('NOT TAKEN.'); return 0
+        raise Refused('the home of the device-backups (%s) has room for none: %d MiB free, %d MiB needed (%d MiB kept free)'
+                      % (where['path'], free // MiB, (need + deps.reserve) // MiB + 1, deps.reserve // MiB))
+    # what this one replaces, decided before it is written: with room for it beside them, they go after it is read back
+    if slots == 1 or for_wipe:
+        promote = None
+        drop = [doc['id'] for doc in loose if slots == 1 or doc['slot'] == 'release']
+    else:
+        promote, drop = rotation(loose, now)
+    first = free < need + deps.reserve
+    if first:
+        deps.say('Room for one more only once the replaced ones are gone: they are deleted first.')
+        _remove(deps, base, device, drop, ' to make room')
     ident = '%s-%s' % (now.strftime('%Y%m%dT%H%M%SZ'), operation[:8])
     base.mkdir(parents=True, exist_ok=True, mode=0o700)
     folder = base / ident
@@ -285,6 +415,9 @@ def create(deps, argv):
                     cliVersions=deps.versions(), home=dict(kind=where['kind'], filesystemUuid=where['filesystemUuid']),
                     instances=[item['instance'] for item in listing if item['kind'] == 'polari-volume'],
                     items=[], notCovered=not_covered, complete=False)
+    if for_wipe:
+        manifest['forWipe'] = True
+        if slots == 1: manifest['heldUntil'] = (now + LONG_TERM_AGE).isoformat()
     _write(folder, manifest)
     deps.say('Device-backup %s of %s in %s' % (ident, device, folder))
     move = HOLD_PREFIX + operation
@@ -294,27 +427,33 @@ def create(deps, argv):
         _write(folder, manifest)
         if row.get('error'):
             deps.say('  %-28s NOT TAKEN: %s' % (row['name'], row['error']))
-            deps.say('The device-backup is incomplete and nothing else was changed. The two kept before are untouched.')
+            deps.say('The device-backup is incomplete and nothing else was changed%s.' % (
+                '' if first else '. The ones kept before are untouched'))
             return 1
         deps.say('  %-28s %8.1f MiB  %s' % (row['name'], row['sizeBytes'] / MiB, row['method']))
     wrong = reread(folder, manifest)
     if wrong:
         for line in wrong: deps.say('  re-read: ' + line)
-        deps.say('The device-backup is incomplete: what was read back is not what was written. The two kept before are untouched.')
+        deps.say('The device-backup is incomplete: what was read back is not what was written%s.' % (
+            '' if first else '. The ones kept before are untouched'))
         return 1
     manifest.update(complete=True, verifiedAt=deps.now().isoformat())
     _write(folder, manifest)
-    deps.say('Every file was read back and matches. Slot: release.')
-    keep, delete = rotation([doc for _, doc, state in held(base, device) if state == 'complete' and doc['id'] != ident], now)
+    deps.say('Every file was read back and matches. Slot: %s.' % ('the only one' if slots == 1 else 'release'))
+    if manifest.get('heldUntil'):
+        deps.say('It is kept until %s; after that the next device-backup replaces it, unless: sudo isle backup keep %s'
+                 % (manifest['heldUntil'][:10], ident))
     for other, doc, state in held(base, device):
-        if state == 'complete' and doc['id'] == keep:
+        if state == 'complete' and doc['id'] == promote:
             doc.update(slot='long-term', slotChangedAt=deps.now().isoformat())
             _write(other, doc)
-            deps.say('The previous one, %s, is now the long-term one.' % keep)
-    for other, doc, state in held(base, device):
-        if state == 'complete' and doc['id'] in delete:
-            shutil.rmtree(other)
-            deps.say('Deleted %s (%s).' % (doc['id'], doc['slot']))
+            deps.say('The previous one, %s, is now the long-term one.' % promote)
+        elif for_wipe and state == 'complete' and doc['slot'] == 'long-term' and doc['id'] not in drop and slots > 1:
+            doc.update(clockFrom=now.isoformat())
+            _write(other, doc)
+            deps.say('The long-term one, %s, stays; its week starts again now.' % doc['id'])
+    if not first: _remove(deps, base, device, drop, '')
+    keep, delete = promote, drop
     for row in not_covered:
         deps.say('  not covered: %s - %s' % (row['name'], row['why']))
     if deps.operation_dir():
@@ -326,8 +465,10 @@ def create(deps, argv):
 # ---------------------------------------------------------------- read-only verbs and the hold
 
 def plan(deps, argv):
-    if argv not in ([], ['--json']):
+    if not set(argv) <= {'--json', '--for-wipe'} or len(set(argv)) != len(argv):
         deps.say(USAGE); return 2
+    where_now = notice(deps, '--for-wipe' in argv)
+    argv = [a for a in argv if a != '--for-wipe']
     where, device = home(deps), deps.device()
     listing, not_covered = items_module.listing(deps)
     base = Path(where['path']) / device
@@ -338,13 +479,14 @@ def plan(deps, argv):
     present = next((p for p in (base, *base.parents) if p.exists()), None)
     try: free = deps.free(present) if present else None
     except OSError: free = None
-    report = dict(device=device, home=where, freeBytes=free, neededBytes=2 * need + deps.reserve, sizeBytes=need,
+    report = dict(device=device, home=where, freeBytes=free, neededBytes=need + deps.reserve, sizeBytes=need,
                   sizesComplete=not any(item['unread'] for item in listing),
-                  ready=free is not None and free >= 2 * need + deps.reserve,
+                  ready=where_now['slots'] > 0,
                   items=[dict({k: item[k] for k in ('name', 'kind', 'sizeBytes', 'unread', 'leftOut')}, **(
                       dict(instance=item['instance'], volume=item['volume'], running=item['running']) if item['kind'] == 'polari-volume' else
                       dict(source=item['source']))) for item in listing],
-                  notCovered=not_covered, held=None if rows is None else existing)
+                  notCovered=not_covered, held=None if rows is None else existing,
+                  slots=where_now['slots'], notice=dict(kind=where_now['kind'], words=where_now['words']))
     if argv:
         deps.say(json.dumps(report, indent=2)); return 0
     deps.say('Device-backup of %s' % device)
@@ -358,8 +500,7 @@ def plan(deps, argv):
             deps.say('      left out: %s - %s' % (row['path'], row['why']))
     for row in not_covered:
         deps.say('  not covered: %s - %s' % (row['name'], row['why']))
-    deps.say('Free on the home: %s MiB; needed: %d MiB. %s' % ('?' if free is None else free // MiB, report['neededBytes'] // MiB + 1,
-                                                                'Ready.' if report['ready'] else 'NOT ready.'))
+    deps.say(where_now['words'])
     deps.say('Kept now: %s' % ('they can be read by root only (sudo isle backup list)' if rows is None else
                                ', '.join('%s (%s)' % (row['id'], row['slot'] or row['state']) for row in existing) or 'none'))
     return 0
@@ -406,6 +547,24 @@ def verify(deps, argv):
     return 1 if wrong else 0
 
 
+def keep(deps, argv, kept=True):
+    verb = 'keep' if kept else 'unkeep'
+    if len(argv) != 1 or not ID.match(argv[0]):
+        deps.say(USAGE); return 2
+    if not deps.is_root():
+        raise Refused('this changes a device-backup. Type: sudo isle backup %s %s' % (verb, argv[0]))
+    folder = Path(home(deps)['path']) / deps.device() / argv[0]
+    doc, state = read_manifest(folder, deps.device())
+    if doc is None or state != 'complete':
+        raise Refused('no complete device-backup %s in %s' % (argv[0], folder.parent))
+    doc['kept'] = kept
+    doc.pop('heldUntil', None)
+    _write(folder, doc)
+    deps.say('%s is %s.' % (argv[0], 'kept: no device-backup replaces it until: sudo isle backup unkeep %s' % argv[0] if kept
+                             else 'no longer kept: the slot rule may replace it'))
+    return 0
+
+
 def release_hold(deps, argv):
     if argv:
         deps.say(USAGE); return 2
@@ -416,6 +575,14 @@ def release_hold(deps, argv):
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError: raise Refused('a device-backup is running now and uses its hold; nothing was changed')
         found, failed = items_module.instances(deps)[0], 0
+        try: left = json.loads(_paused_file(deps).read_text()).get('containers') or []
+        except (OSError, ValueError, AttributeError): left = []
+        still = [c for c in left if deps.docker(['unpause', c])[0] != 0
+                 and deps.docker(['container', 'inspect', '--format', '{{.State.Paused}}', c])[1].strip() == 'true']
+        _note_paused(deps, still)
+        if left: deps.say('Containers a device-backup paused: %d started again%s.' % (len(left) - len(still),
+                          ', %d could not be' % len(still) if still else ''))
+        failed += len(still)
         for item in found:
             if not item['running']:
                 deps.say('%s: not running, nothing held.' % item['instance']); continue
@@ -535,7 +702,7 @@ def before(deps, argv):
     return device_backup_apply.before(deps, argv, sys.modules[__name__])
 
 
-VERBS = {'plan': plan, 'create': create, 'list': listing_verb, 'verify': verify, 'release-hold': release_hold, 'restore': restore,
+VERBS = {'plan': plan, 'create': create, 'keep': keep, 'unkeep': lambda deps, argv: keep(deps, argv, False), 'list': listing_verb, 'verify': verify, 'release-hold': release_hold, 'restore': restore,
          'before': before}
 
 

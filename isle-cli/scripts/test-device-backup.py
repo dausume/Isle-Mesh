@@ -123,9 +123,11 @@ class World(db.Deps):
         self.machine = Machine(self.tmp)
         self.said, self.root, self.clock, self.ticks, self.free_bytes, self.op = [], True, START, 0, 10 ** 9, 'b' * 32
         self.containers, self.volume_rows, self.gates, self.unresolved, self.routes, self.archived = {}, {}, {}, set(), [], []
-        self.spoil = None
+        self.spoil, self.paused_while = None, []
         self.add_instance('alpha')
         self.volume_rows['some-other-stack_db'] = dict(Driver='local', Mountpoint=str(self.volumes / 'unrelated'))
+        self._put(self.volumes / 'unrelated' / 'ibdata1', 'rows of a stack database')
+        self.users, self.paused, self.pauses, self.refuse_unpause = {'some-other-stack_db': ['c' * 64]}, set(), [], False
         self.volume_rows['a' * 64] = dict(Driver='local', Mountpoint=str(self.volumes / 'anonymous'))
         if backup_partition: self.assign(BACKUP_FS, 'backup')
 
@@ -166,10 +168,17 @@ class World(db.Deps):
         if args[:2] == ['container', 'inspect']: return (0, json.dumps([self.containers[args[2]]])) if args[2] in self.containers else (1, '[]')
         if args[:2] == ['volume', 'inspect']: return (0, json.dumps([self.volume_rows[args[2]]])) if args[2] in self.volume_rows else (1, '[]')
         if args[:2] == ['volume', 'ls']: return 0, '\n'.join(self.volume_rows) + '\n'
+        if args[0] == 'ps': return 0, '\n'.join(self.users.get(args[-1].split('=', 1)[1], []))
+        if args[0] == 'pause': self.paused.add(args[1]); self.pauses.append(args[1]); return 0, ''
+        if args[0] == 'unpause':
+            if self.refuse_unpause: return 1, ''
+            self.paused.discard(args[1]); return 0, ''
+        if args[:2] == ['container', 'inspect'] and args[2] == '--format': return 0, 'true' if args[-1] in self.paused else 'false'
         raise AssertionError(args)
 
     def archive(self, source, left_out, target):
         self.archived.append((Path(source).name, {api: gate.up for api, gate in self.gates.items()}))
+        self.paused_while.append((Path(source).name, set(self.paused)))
         done = super().archive(source, left_out, target)
         if self.spoil: return self.spoil(done, target)
         return done
@@ -207,18 +216,19 @@ class DeviceBackup(unittest.TestCase):
         self.assertEqual(self.w.run('plan'), 0)
         text = self.w.text()
         for part in ('Device-backup of ' + DEVICE, 'isle-settings', 'isle-state', 'polari-alpha', 'behind the write gate of instance alpha',
-                     'left out: apt/repo', 'left out: artifacts', 'left out: operations', 'not covered: volume some-other-stack_db',
-                     'no partition with the role backup', 'Ready.', 'Kept now: none'):
+                     'left out: apt/repo', 'left out: artifacts', 'left out: operations', 'volume-some-other-stack_db',
+                     'no partition with the role backup', 'in the release slot', 'Kept now: none'):
             self.assertIn(part, text)
         self.assertNotIn('a' * 64, text)                 # an anonymous volume is not named
         self.assertEqual(before, sorted(str(p) for p in Path(self.dir.name).rglob('*')))
         self.assertEqual(self.w.gates['https://api.alpha.isle'].calls, [])     # a plan never touches the write gate
         self.assertEqual(self.w.run('plan', '--json'), 0)
         report = json.loads(self.w.text())
-        self.assertEqual([i['name'] for i in report['items']], ['isle-settings', 'isle-state', 'polari-alpha'])
+        self.assertEqual([i['name'] for i in report['items']], ['isle-settings', 'isle-state', 'polari-alpha', 'volume-some-other-stack_db'])
         self.assertTrue(report['ready'] and report['home']['kind'] == 'local' and report['held'] == [])
+        self.assertEqual(report['notCovered'], [])
         self.w.free_bytes = 10
-        self.w.run('plan'); self.assertIn('NOT ready.', self.w.text())
+        self.w.run('plan'); self.assertIn('NO BACKUP: the home', self.w.text())
 
     # ---- create
 
@@ -227,17 +237,18 @@ class DeviceBackup(unittest.TestCase):
         folder = self.w.base() / ident
         doc = json.loads((folder / db.MANIFEST).read_text())
         self.assertTrue(doc['complete'] and doc['slot'] == 'release' and doc['device'] == DEVICE and doc['kind'] == db.KIND)
-        self.assertEqual([i['name'] for i in doc['items']], ['isle-settings', 'isle-state', 'polari-alpha'])
+        self.assertEqual([i['name'] for i in doc['items']], ['isle-settings', 'isle-state', 'polari-alpha', 'volume-some-other-stack_db'])
         self.assertEqual(doc['instances'], ['alpha'])
         self.assertEqual(doc['home'], dict(kind='local', filesystemUuid=None))
-        self.assertEqual([r['name'] for r in doc['notCovered']], ['volume some-other-stack_db'])
+        self.assertEqual(doc['notCovered'], [])
         self.assertEqual(db.reread(folder, doc), [])
         for item in doc['items']:
             self.assertEqual(stat.S_IMODE((folder / item['file']).stat().st_mode), 0o600)
             self.assertRegex(item['sha256'], r'^[0-9a-f]{64}$')
         self.assertEqual(stat.S_IMODE((folder / db.MANIFEST).stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
-        settings, state, volume = (names_in(folder / i['file']) for i in doc['items'])
+        settings, state, volume, stack = (names_in(folder / i['file']) for i in doc['items'])
+        self.assertIn('./ibdata1', stack)
         self.assertTrue({'./ca/isle-root.key', './apt/gnupg/key', './device-name', './polari/alpha/deployment.json'} <= settings)
         self.assertFalse(any(n.startswith('./apt/repo') for n in settings))
         self.assertTrue({'./desired-release.json', './hotfix/receipt.json'} <= state)
@@ -281,13 +292,14 @@ class DeviceBackup(unittest.TestCase):
         self.w._put(self.w.polari_dir / 'gone' / 'deployment.json', json.dumps(dict(role='backend', backend_url='https://api.gone.isle')))
         self.w.add_instance('remote', driver='nfs')
         items, missing = dbi.listing(self.w)
-        self.assertEqual([i['name'] for i in items], ['isle-settings', 'isle-state', 'polari-isle', 'polari-alpha'])
+        self.assertEqual([i['name'] for i in items], ['isle-settings', 'isle-state', 'polari-isle', 'polari-alpha',
+                                                      'volume-prf-front_backend-data', 'volume-some-other-stack_db'])
         why = {row['name']: row['why'] for row in missing}
         self.assertIn('cannot be read', why['instance broken'])
         self.assertIn('no container prf-gone-backend and no data volume', why['instance gone'])
         self.assertIn('not a local Docker volume', why['instance remote'])
         self.assertNotIn('instance front', why)
-        self.assertIn('volume prf-front_backend-data', why)                    # its volume exists and nothing covers it: said, not dropped
+        self.assertNotIn('volume prf-front_backend-data', why)                 # its volume exists: taken as a volume of this machine
 
     def test_a_removed_container_still_has_its_volume_copied(self):
         del self.w.containers['prf-alpha-backend']
@@ -389,7 +401,7 @@ class DeviceBackup(unittest.TestCase):
         self.w.free_bytes = 500
         self.assertEqual(self.w.run('create', '--yes'), 1)
         self.assertIn('Refused:', self.w.text())
-        self.assertIn('MiB are needed', self.w.text())
+        self.assertIn('has room for none', self.w.text())
         self.assertFalse((self.w.state / db.FOLDER).exists())
         self.assertEqual(self.w.gates['https://api.alpha.isle'].calls, [])
 
@@ -450,6 +462,130 @@ class DeviceBackup(unittest.TestCase):
                                                          createdAt=START.isoformat(), items=[], complete=True)))
         self.make(days=1)
         self.assertTrue(other.exists())
+
+    # ---- every named volume, its containers paused while it is copied
+
+    def test_a_volume_is_copied_while_its_containers_are_paused_and_they_run_again(self):
+        ident = self.make()
+        self.assertEqual(dict(self.w.paused_while)['unrelated'], {'c' * 64})        # paused during its own copy
+        self.assertEqual(dict(self.w.paused_while)['settings'], set())              # and only then
+        self.assertEqual(self.w.paused, set())
+        row = json.loads((self.w.base() / ident / db.MANIFEST).read_text())['items'][3]
+        self.assertEqual((row['kind'], row['source'], row['paused']), ('docker-volume', 'some-other-stack_db', 1))
+        self.assertFalse(db._paused_file(self.w).exists())
+
+    def test_a_container_left_paused_is_said_and_started_again_by_release_hold(self):
+        self.w.refuse_unpause = True
+        self.assertEqual(self.w.run('create', '--yes'), 1)
+        self.assertIn('stayed paused. Start them again with: sudo isle backup release-hold', self.w.text())
+        self.assertTrue(db._paused_file(self.w).exists())
+        self.w.refuse_unpause = False
+        self.assertEqual(self.w.run('release-hold'), 0)
+        self.assertIn('Containers a device-backup paused: 1 started again', self.w.text())
+        self.assertEqual(self.w.paused, set()); self.assertFalse(db._paused_file(self.w).exists())
+
+    # ---- slots by room, keep, and the wipe
+
+    def need(self, world=None):
+        world = world or self.w
+        return sum(item['sizeBytes'] for item in dbi.listing(world)[0]) + world.reserve
+
+    def held_docs(self, world=None):
+        world = world or self.w
+        return {doc['id']: doc for _, doc, state in db.held(world.base(), DEVICE) if state == 'complete'}
+
+    def test_room_for_one_replaces_the_one_there_first(self):
+        first = self.make()
+        size = db._size(self.held_docs()[first])
+        self.w.free_bytes = self.need() - size + 10              # one fits only once the one there is gone
+        second = self.make(days=1)
+        self.assertEqual(self.w.kept(), {second: 'release'})
+        self.assertIn('deleted first', self.w.text())
+        self.assertIn('Slot: the only one', self.w.text())
+
+    def test_no_room_is_refused_for_a_release_and_skipped_for_a_wipe(self):
+        self.w.free_bytes = 1
+        self.assertEqual(self.w.run('create', '--yes'), 1)
+        self.assertEqual(self.w.run('create', '--yes', '--for-wipe'), 0)      # only the state folder: a wipe takes none there
+        self.assertIn('no partition with the role backup', self.w.text())
+        world = World(tempfile.mkdtemp(dir=self.dir.name), backup_partition=True)
+        world.free_bytes = 1
+        self.assertEqual(world.run('create', '--yes', '--for-wipe'), 0)
+        self.assertIn('NO BACKUP: the home', world.text()); self.assertIn('NOT TAKEN', world.text())
+        self.assertEqual(world.kept(), {})
+
+    def test_a_wipe_with_no_backup_partition_takes_none(self):
+        self.assertEqual(self.w.run('create', '--yes', '--for-wipe'), 0)
+        self.assertIn('NO BACKUP: this machine has no partition with the role backup', self.w.text())
+        self.assertFalse((self.w.state / db.FOLDER).exists())
+        self.assertEqual(self.w.run('plan', '--for-wipe'), 0)
+        self.assertIn('NO BACKUP: this machine has no partition with the role backup', self.w.text())
+
+    def test_a_wipe_into_the_only_slot_is_kept_a_week_then_replaced(self):
+        world = World(tempfile.mkdtemp(dir=self.dir.name), backup_partition=True)
+        old = self.make(world)
+        world.free_bytes = self.need(world) - db._size(self.held_docs(world)[old]) + 10
+        world.run('plan', '--for-wipe')
+        self.assertIn('the only slot: the one there now (%s) is replaced' % old, world.text())
+        self.assertIn('kept for a week of the new isle', world.text())
+        world.clock += timedelta(hours=1)
+        self.assertEqual(world.run('create', '--yes', '--for-wipe'), 0, world.text())
+        wiped = max(world.kept())
+        self.assertEqual(set(world.kept()), {wiped})
+        doc = self.held_docs(world)[wiped]
+        self.assertTrue(doc['forWipe']); self.assertEqual(doc['heldUntil'], (world.clock + timedelta(days=7)).isoformat())
+        world.free_bytes = 10                                     # the new isle: its slot is held for the week
+        world.clock += timedelta(days=3)
+        self.assertEqual(world.run('create', '--yes'), 0)
+        self.assertIn('NOT TAKEN', world.text()); self.assertIn(wiped, world.text())
+        self.assertEqual(set(world.kept()), {wiped})
+        world.clock += timedelta(days=4)                          # the week is over: the new isle's replaces it
+        world.free_bytes = self.need(world) - db._size(doc) + 10
+        self.assertEqual(world.run('create', '--yes'), 0, world.text())
+        self.assertNotIn(wiped, world.kept())
+
+    def test_keep_stops_the_week_from_ending_and_unkeep_lets_it(self):
+        world = World(tempfile.mkdtemp(dir=self.dir.name), backup_partition=True)
+        world.free_bytes = 10 ** 9
+        world.run('create', '--yes', '--for-wipe')
+        wiped = max(world.kept())
+        self.assertEqual(world.run('keep', wiped), 0)
+        self.assertTrue(self.held_docs(world)[wiped]['kept'])
+        world.free_bytes = 10
+        world.clock += timedelta(days=30)
+        self.assertEqual(world.run('create', '--yes'), 0); self.assertIn('NOT TAKEN', world.text())
+        self.assertEqual(world.run('unkeep', wiped), 0)
+        self.assertEqual(world.run('create', '--yes'), 1)          # free space alone: still no room, now a refusal
+        world.free_bytes = self.need(world) - db._size(self.held_docs(world)[wiped]) + 10
+        self.assertEqual(world.run('create', '--yes'), 0); self.assertNotIn(wiped, world.kept())
+        world.root = False
+        self.assertEqual(world.run('keep', max(world.kept())), 1)
+        for argv in (['keep'], ['keep', 'x'], ['unkeep', '../x']):
+            self.assertEqual(world.run(*argv), 2)
+
+    def test_a_wipe_with_two_slots_replaces_the_release_one_and_restarts_the_long_term_week(self):
+        world = World(tempfile.mkdtemp(dir=self.dir.name), backup_partition=True)
+        long_term = self.make(world)
+        release = self.make(world, days=10)
+        self.assertEqual(world.kept(), {long_term: 'long-term', release: 'release'})
+        world.clock += timedelta(days=1)
+        self.assertEqual(world.run('create', '--yes', '--for-wipe'), 0, world.text())
+        wiped = max(world.kept())
+        self.assertEqual(world.kept(), {long_term: 'long-term', wiped: 'release'})     # long-term not replaced, though 11 days old
+        self.assertEqual(self.held_docs(world)[long_term]['clockFrom'], world.clock.isoformat())
+        self.assertNotIn('heldUntil', self.held_docs(world)[wiped])
+        newer = self.make(world, days=3)                          # 3 days into the new isle: the wipe's one is replaced
+        self.assertEqual(world.kept(), {long_term: 'long-term', newer: 'release'})
+        newest = self.make(world, days=4)                         # a week after the wipe: the long-term one is replaced
+        self.assertEqual(world.kept(), {newer: 'long-term', newest: 'release'})
+
+    def test_rotation_counts_the_long_term_week_from_the_wipe(self):
+        def doc(ident, slot, days, **more): return dict(id=ident, slot=slot, createdAt=(START - timedelta(days=days)).isoformat(), **more)
+        restarted = doc('l', 'long-term', 30, clockFrom=(START - timedelta(days=2)).isoformat())
+        self.assertEqual(db.rotation([doc('r', 'release', 1), restarted], START), (None, ['r']))
+        self.assertTrue(db.protected(doc('k', 'release', 1, kept=True), START))
+        self.assertTrue(db.protected(doc('h', 'release', 1, heldUntil=(START + timedelta(days=1)).isoformat()), START))
+        self.assertFalse(db.protected(doc('h', 'release', 1, heldUntil=START.isoformat()), START))
 
     # ---- where they live
 
@@ -515,7 +651,7 @@ class DeviceBackup(unittest.TestCase):
         self.assertEqual(self.w.run('list', '--json'), 0)
         self.assertEqual([r['slot'] for r in json.loads(self.w.text())['deviceBackups']], ['long-term', 'release'])
         self.assertEqual(self.w.run('verify', second), 0)
-        self.assertIn('every file matches its record (3 files)', self.w.text())
+        self.assertIn('every file matches its record (4 files)', self.w.text())
         doc = json.loads((self.w.base() / second / db.MANIFEST).read_text())
         target = self.w.base() / second / doc['items'][1]['file']
         raw = bytearray(target.read_bytes()); raw[-1] ^= 1; target.write_bytes(bytes(raw))

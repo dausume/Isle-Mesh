@@ -96,7 +96,7 @@ class Drill(unittest.TestCase):
         doc = self.record(ident)
         self.assertEqual((doc['kind'], doc['version'], doc['id'], doc['device'], doc['passed']), (db.DRILL_KIND, 1, ident, fx.DEVICE, True))
         self.assertEqual(doc['cliVersions'], {'isle-mesh-cli': '0.0.0+test'})
-        self.assertEqual([row['name'] for row in doc['items']], ['isle-settings', 'isle-state', 'polari-alpha'])
+        self.assertEqual([row['name'] for row in doc['items']], ['isle-settings', 'isle-state', 'polari-alpha', 'volume-some-other-stack_db'])
         self.assertTrue(all(row['wrong'] == [] and row['wrongCount'] == 0 for row in doc['items']))
         volume = doc['items'][2]
         self.assertEqual((volume['files'], volume['bytes']), (1, (self.volume / 'polari.db').stat().st_size))
@@ -154,7 +154,7 @@ class Drill(unittest.TestCase):
         def change(name, target):
             if 'isle-settings' in name: (target / 'ca' / 'isle-root.key').write_text('the CA kex')      # same length
         ident, doc = self.failing(change, 'ca/isle-root.key: its bytes are not those of the archive')
-        self.assertEqual([row['wrongCount'] for row in doc['items']], [1, 0, 0])
+        self.assertEqual([row['wrongCount'] for row in doc['items']], [1, 0, 0, 0])
         self.assertEqual(self.w.run('list'), 0)
         self.assertIn('drill: failed', self.w.text())
 
@@ -244,7 +244,7 @@ class Drill(unittest.TestCase):
         self.assertEqual(self.w.run('restore', ident, '--drill'), 1)
         self.assertIn('tar ended with exit 2: no room', self.w.text())
         self.assertFalse((self.w.base() / (db.SCRATCH + ident)).exists())
-        self.assertEqual([row['wrongCount'] for row in self.record(ident)['items']], [1, 1, 1])
+        self.assertEqual([row['wrongCount'] for row in self.record(ident)['items']], [1, 1, 1, 1])
 
     def test_the_real_unpack_reports_a_tar_that_fails(self):
         target = self.w.tmp / 'empty'; target.mkdir()
@@ -312,7 +312,7 @@ class Drill(unittest.TestCase):
     def test_too_little_room_is_refused_before_anything_is_unpacked(self):
         ident = self.make()
         self.never()
-        need = sum(drill.totals(drill.contents(self.archive_of(ident, name)))[2] for name in ('isle-settings', 'isle-state', 'polari-alpha'))
+        need = sum(drill.totals(drill.contents(self.archive_of(ident, name)))[2] for name in ('isle-settings', 'isle-state', 'polari-alpha', 'volume-some-other-stack_db'))
         self.w.free_bytes = need + self.w.reserve - 1
         self.assertEqual(self.w.run('restore', ident, '--drill'), 1)
         self.assertIn('Refused: the scratch copy needs', self.w.text())
