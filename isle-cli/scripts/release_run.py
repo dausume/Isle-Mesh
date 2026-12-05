@@ -1725,6 +1725,10 @@ HELP = """isle release - one reviewed release across the isle (slice 2)
   sudo isle release follow [--yes] [--auto]   member: verify the signed approval, then run this device's steps;
         --auto is what isle-release-follow.timer runs (no prompt, quiet when there is nothing to do, halts after 3 failures)
   isle release status [run-id]                per step state and operation id; on the core also the member table
+  isle release devices [--table]              read-only, any machine: the release the isle is on, and for every machine
+        the isle CLI it has installed, when it last reported, and whether it is current, behind, quiet or away.
+        Exit 0 only when every machine is current (the same isle commands on each); a machine not heard from
+        for over 7 days is listed as away and not counted.
   sudo isle release approval-key              core: mint the approval key if needed, print its certificate details
   isle release setting                        where a run may be started: core-only (the default) or any-device
   sudo isle release setting <core-only|any-device>   core: choose it; members read it from the core.

@@ -11,6 +11,9 @@
 #                                         device's steps. --auto (isle-release-follow.timer) prompts for nothing and is
 #                                         quiet when there is nothing to do
 #   isle release status [run-id]          per-step receipts (on the core also the member reports)
+#   isle release devices [--table]        read-only, any machine: the release the isle is on and what every machine has
+#                                         installed; exit 0 only when every machine is current (one not heard from for
+#                                         over 7 days is listed as away and not counted)
 #   sudo isle release approval-key        core: mint the approval key if needed and show its certificate
 #   isle release setting [core-only|any-device]   where a run may be started (changed on the core, with sudo; default
 #                                         core-only)
@@ -26,6 +29,7 @@
 set -u
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 case "${1:-help}" in
+    devices) shift; exec python3 "$DIR/release_devices.py" "$@" ;;
     # run / follow / approval-key / setting <value> need root, but release_run.py says so itself, AFTER it has checked that this device has
     # the role the verb needs: a member must hear "core only" without first being asked for a password.
     build|run|follow|approval-key|setting|intake|offer|check|status|help|-h|--help) ;;

@@ -22,14 +22,19 @@ const scriptsDir = path.join(__dirname, 'scripts');
 //   aliases:    alternate names for the same command
 //   docker:     true → warn if the user isn't in the docker group first
 //   deprecated: string → print a deprecation notice before running
+//   verbs:      every first word the group takes (test-command-missing.py holds each list to its script). When the
+//               group fails on a word that is not in its list, the person is told what release this machine and the
+//               isle are on (command_missing.py). A group without a list says only what its own script says.
 // ─────────────────────────────────────────────────────────────────────────────
 const commands = {
   update: { script: 'update.sh', desc: 'Review/apply exact local release through shared journal' },
   reconcile: { script: 'reconcile.sh', desc: 'Reconcile existing local membership routes and reports' },
   identity: { script: 'identity.sh', desc: 'Saved member identity: status/plan; guarded reconcile of the registration name to the canonical device-name (journaled)' },
   operation: { script: 'operation.sh', desc: 'Durable shared operation status/retry <id>' },
-  release: { script: 'release.sh', desc: 'One reviewed release across the isle: check/run (core)/follow (member)/status/setting' },
-  hotfix: { script: 'hotfix.sh', desc: 'Named, idempotent repairs of state already on this device: list/status/check/apply <name>' },
+  release: { script: 'release.sh', desc: 'One reviewed release across the isle: check/run (core)/follow (member)/status/setting; devices (what every machine has installed)',
+    verbs: ['devices', 'build', 'run', 'follow', 'approval-key', 'setting', 'intake', 'offer', 'check', 'status'] },
+  hotfix: { script: 'hotfix.sh', desc: 'Named, idempotent repairs of state already on this device: list/status/check/apply <name>',
+    verbs: ['apply', 'list', 'status', 'check'] },
   backup: { script: 'backup.sh', desc: 'Device-backups of this machine: plan/create/list/verify <id>/release-hold/restore <id> --drill|--apply/before list|drop (two kept: release, long-term)' },
   // Namespace modules (dispatch their own subcommands)
   app:      { script: 'app.sh',      desc: 'Mesh application management', docker: true },
@@ -74,7 +79,11 @@ const commands = {
   names: { script: 'names.sh', desc: 'Memorable device-name suggestions and instance-name planning' },
   capabilities: { script: 'capabilities.sh', desc: 'Read-only timestamped device observations (status --json; explicit --publish)' },
   os: { script: 'os.sh', desc: 'Supported operating systems: list (the record), check (this machine), devices (every machine of the isle), dependencies build|check (the packages one system needs offline)' },
-  storage: { script: 'storage.sh', desc: 'Disk inventory, device and partition roles, placement preflight and dataset migration' },
+  storage: { script: 'storage.sh', desc: 'Disk inventory, device and partition roles, placement preflight and dataset migration',
+    verbs: ['migrate', 'sync', 'authorize', 'mark-migrated', 'cutover', 'rollback', 'recover', 'accept', 'reconcile-address', 'witness',
+      'units-apply', 'relay', 'publish-manifest', 'gc', 'domain-entry', 'fence-check', 'after-publication', 'view-export', 'placement',
+      'units', 'drive', 'survey', 'device', 'partition', 'role', 'kind', 'need', 'association', 'slot', 'docker-root',
+      'authorize-placement', 'accept-placement', 'list', 'check', 'check-path', 'guard-domain', 'status', 'snapshot', 'verify'] },
   status:    { script: 'status.sh',    desc: 'Comprehensive system status (all components)' },
   diagnose:  { script: 'diagnose.sh',  desc: 'Mesh-expansion hardware capacity diagnostic', aliases: ['capacity'] },
   test:      { script: 'test.sh',      desc: 'Run diagnostic tests (isle/mdns/all/check)' },
@@ -103,6 +112,14 @@ const namespacelessCommands = [
   'discover', 'ssl', 'mesh-app-scaffolding', 'mesh-proxy', 'proxy',
   'embed-jinja', 'jinja', 'sample',
 ];
+
+// After a command this CLI does not have: what release this machine and the isle are on. Never changes the exit code.
+const explainMissing = (words) => {
+  try {
+    execFileSync('python3', [path.join(scriptsDir, 'command_missing.py'), ...words], { stdio: 'inherit', timeout: 30000 });
+  } catch (err) { /* the refusal above already said the command is not known */ }
+};
+const isVerb = (word) => word !== undefined && !word.startsWith('-') && word !== 'help';
 
 const makeExecutable = (filePath) => {
   try {
@@ -322,6 +339,7 @@ const def = commands[resolve(command)];
 if (!def) {
   console.log('\x1b[31mUnknown command:\x1b[0m', command);
   console.log('\nUse \x1b[36misle help\x1b[0m to see available commands.');
+  if (isVerb(command)) explainMissing([command]);
   process.exit(1);
 }
 
@@ -340,5 +358,6 @@ try {
   execFileSync('bash', [scriptPath, ...args], { stdio: 'inherit', cwd });
 } catch (error) {
   // The script already printed its own error; exit with its code, no Node stack.
+  if (def.verbs && isVerb(subcommand) && !def.verbs.includes(subcommand)) explainMissing([resolve(command), subcommand]);
   process.exit(error.status || 1);
 }
