@@ -503,6 +503,24 @@ and the release then carries the set with it.
 - The core copies a packet before it runs it, so it needs the size of the set and 256 MiB more free where it keeps
   its runs. `isle release check <packet>` on the core says so.
 
+### How a member follows a release run
+
+A member runs its own steps from `isle-release-follow.timer` (about every two minutes); nobody types anything on
+it. `sudo isle release follow` does the same by hand and is never needed for a run that goes well.
+
+- A run that fails three times on the timer is **halted**: the timer leaves it alone, `isle release status` says
+  `HALTED, needs: sudo isle release follow`, and the core's table of the members shows it as failed.
+- An update that only stopped **waiting for an answer** is not one of those three (2026-12-06, after release 102
+  halted a member while the core was slow for a quarter of an hour). That is: the device's own instance was not
+  ready in time, its engine registrations did not get through, or the core was not ready for the retry. The run
+  is then `waiting`, not failed: the timer tries the same operation again five minutes later, for up to three
+  hours from the first such stop, and halts only after that. Meanwhile the core shows the member as running, with
+  `waiting, tries again on its own` in front of the step.
+- The operation journal records the stage where an update stopped, not why. So every stop at one of those stages
+  is waited out, a real fault there included; that one halts three hours later instead of after a few minutes.
+- Everything else halts as before: a package that does not install, a signature or hash that does not verify, an
+  operation the journal marks as not retryable, a verify check that fails.
+
 ### Starting a release run from a member (start setting `any-device`)
 
 By default a release run is started on the core only. The core can allow members to start one:

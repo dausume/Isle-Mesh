@@ -155,6 +155,7 @@ class Fake(rr.Deps):
         self.assets_ok = True
         self.update_rcs, self.status_retryable, self.install_rc = [0], True, 0
         self.status_state, self.notice_fail_until, self.instance = 'failed', 0, None
+        self.status_stage = None
         self.modules_ok_after, self.updates_body, self.http_log = 0, None, []
         self.apt_ok_after = 0                                  # apt.isle away until then (its device following too)
         self.modules_stuck = ()
@@ -263,7 +264,8 @@ class Fake(rr.Deps):
             self.events.append('retry')
             rc = self.update_rcs.pop(0)
             return rc, 'Operation: ' + 'd' * 32 + '\n'
-        if 'operations.py status' in joined: return 0, json.dumps({'state': self.status_state, 'retryable': self.status_retryable})
+        if 'operations.py status' in joined:
+            return 0, json.dumps(dict({'state': self.status_state, 'retryable': self.status_retryable}, **({'stage': self.status_stage} if self.status_stage else {})))
         if argv[:2] == ['docker', 'ps']: return 0, 'cont1\n'
         if argv[:2] == ['docker', 'inspect']: return 0, self.inspect_image + '\n'
         raise AssertionError('unexpected command ' + joined)
@@ -1047,6 +1049,85 @@ def auto_halts_after_three_failures_and_a_manual_follow_resumes():
         r = json.loads((f.runs_dir / pk.run_id / 'receipt.json').read_text())
         assert r['state'] == 'done' and 'halted' not in r and 'needs' not in r and r['autoAttempts'] == 0
 
+def auto_follow(t, pk, body, at, **knobs):
+    """One firing of the follow timer on member1, `at` seconds after the base time; -> (exit code, world, receipt)."""
+    f = Fake(t, 'remote', 'member1'); f.updates_body = body; f.clock = f.t0 = BASE + at
+    for k, v in knobs.items(): setattr(f, k, v)
+    code = rr.main(['follow', '--auto'], f)
+    return code, f, rr.Deps.read_json(f, f.runs_dir / pk.run_id / 'receipt.json')
+
+BASE = time.time() + 7200
+
+@test
+def auto_does_not_halt_an_update_that_only_stopped_waiting_for_an_answer():
+    with tmp() as t:
+        d, pk, f0 = member(t); body = announce(f0, pk); slow = dict(update_rcs=[1, 1], status_stage='provider-engines')
+        code, f, r = auto_follow(t, pk, body, 0, **slow)                                   # the update and its one retry both stop there
+        assert code == 1 and f.events == ['update', 'retry'] and r['state'] == 'waiting' and r['autoAttempts'] == 0 and 'halted' not in r, (f.said, r)
+        assert r['waiting']['tries'] == 1 and r['waiting']['stage'] == 'provider-engines'
+        assert any(l.startswith('WAITING:') and 'not halted' in l and 'engine registrations' in l for l in f.said) and not any('HALTED' in l for l in f.said)
+        fact = json.loads(rr.report_fact(f.runs_dir))                                       # the core sees a member that is still going
+        assert fact['state'] == 'running' and fact['step'].startswith('waiting, tries again on its own: '), fact
+        f.said.clear(); assert rr.main(['status'], f) == 0 and 'waiting (not halted' in f.said[0] and 'try 1' in f.said[0], f.said
+        code, f, r = auto_follow(t, pk, body, 120, **slow)                                  # the timer fires inside the pause: quiet, nothing runs
+        assert code == 0 and not f.said and not f.events and r['waiting']['tries'] == 1
+        for n in range(2, 8):                                                               # far more than three tries: never counted, never halted
+            code, f, r = auto_follow(t, pk, body, (n - 1) * 400, update_rcs=[1], status_stage='provider-readiness' if n % 2 else 'provider-engines')
+            assert code == 1 and f.events == ['retry'] and r['state'] == 'waiting' and r['autoAttempts'] == 0 and 'halted' not in r, (n, f.said)
+            assert r['waiting']['tries'] == n and r['waiting']['sinceTime'] == BASE
+        code, f, r = auto_follow(t, pk, body, 3000, update_rcs=[0])                         # the answer comes: the same operation finishes
+        assert code == 0 and f.events == ['retry'] and r['state'] == 'done' and 'waiting' not in r and 'halted' not in r, f.said
+        assert json.loads(rr.report_fact(f.runs_dir))['state'] == 'done'
+
+@test
+def auto_halts_a_waiting_update_when_the_limit_has_passed_and_a_manual_follow_resumes():
+    with tmp() as t:
+        d, pk, f0 = member(t); body = announce(f0, pk); slow = dict(update_rcs=[1, 1], status_stage='provider-engines')
+        code, f, r = auto_follow(t, pk, body, 0, **slow); assert r['state'] == 'waiting'
+        code, f, r = auto_follow(t, pk, body, rr.WAIT_LIMIT - 60, update_rcs=[1], status_stage='provider-engines'); assert r['state'] == 'waiting' and 'halted' not in r
+        code, f, r = auto_follow(t, pk, body, rr.WAIT_LIMIT + 300, update_rcs=[1], status_stage='provider-engines')
+        assert code == 1 and r['state'] == 'failed' and r['halted'] is True and r['needs'] == 'sudo isle release follow' and 'waiting' not in r, r
+        assert any(l.startswith('HALTED:') and 'trying again for 3 hours' in l and 'sudo isle release follow' in l for l in f.said), f.said
+        assert json.loads(rr.report_fact(f.runs_dir))['state'] == 'failed'
+        code, f, r = auto_follow(t, pk, body, rr.WAIT_LIMIT + 900, update_rcs=[0]); assert code == 0 and not f.said and not f.events     # halted: quiet
+        f = Fake(t, 'remote', 'member1'); f.updates_body = body; f.update_rcs = [0]
+        assert rr.main(['follow', '--yes'], f) == 0 and f.events == ['retry'], f.said
+        r = json.loads((f.runs_dir / pk.run_id / 'receipt.json').read_text()); assert r['state'] == 'done' and 'halted' not in r and 'waiting' not in r
+
+@test
+def auto_waits_out_a_core_that_is_not_ready_before_the_retry():
+    with tmp() as t:
+        d, pk, f0 = member(t); body = announce(f0, pk)
+        code, f, r = auto_follow(t, pk, body, 0, update_rcs=[1], modules_ok_after=10 ** 9)   # the update fails; the core never becomes ready for the retry
+        assert code == 1 and f.events == ['update'] and r['state'] == 'waiting' and r['waiting']['stage'] == 'core-not-ready' and r['autoAttempts'] == 0, (f.said, r)
+        assert any(l.startswith('WAITING:') and 'the core' in l for l in f.said)
+        code, f, r = auto_follow(t, pk, body, 1000, update_rcs=[0])
+        assert code == 0 and f.events == ['retry'] and r['state'] == 'done', f.said
+
+@test
+def auto_still_counts_and_halts_on_failures_that_are_not_a_slow_answer():
+    with tmp() as t:        # retryable, but stopped where nothing is waited for (the packages): counted, halted after three
+        d, pk, f0 = member(t); body = announce(f0, pk)
+        for n in (1, 2, 3):
+            code, f, r = auto_follow(t, pk, body, n * 400, update_rcs=[1, 1] if n == 1 else [1], status_stage='installing-packages')
+            assert code == 1 and r['autoAttempts'] == n and bool(r.get('halted')) == (n == 3) and 'waiting' not in r, (n, f.said, r)
+        assert r['state'] == 'failed' and any('HALTED' in l and 'after 3 automatic attempts' in l for l in f.said)
+    with tmp() as t:        # a waiting stage but the journal says not retryable: a failure like any other
+        d, pk, f0 = member(t); body = announce(f0, pk)
+        code, f, r = auto_follow(t, pk, body, 0, update_rcs=[1], status_retryable=False, status_stage='provider-engines')
+        assert code == 1 and r['state'] == 'failed' and r['autoAttempts'] == 1 and 'waiting' not in r, r
+    with tmp() as t:        # one slow stop, then real failures: the slow stop is forgotten and three real ones halt
+        d, pk, f0 = member(t); body = announce(f0, pk)
+        code, f, r = auto_follow(t, pk, body, 0, update_rcs=[1, 1], status_stage='provider-engines'); assert r['state'] == 'waiting'
+        for n in (1, 2, 3):
+            code, f, r = auto_follow(t, pk, body, n * 400, update_rcs=[1], status_stage='installing-packages')
+            assert r['autoAttempts'] == n and 'waiting' not in r and bool(r.get('halted')) == (n == 3), (n, r)
+    with tmp() as t:        # a hand-typed follow never waits: it says the refusal and leaves the run failed, as before
+        d, pk, f0 = member(t); body = announce(f0, pk)
+        f = Fake(t, 'remote', 'member1'); f.updates_body = body; f.update_rcs = [1, 1]; f.status_stage = 'provider-engines'
+        assert rr.main(['follow', '--yes'], f) == 1 and refused(f) and not any(l.startswith('WAITING') for l in f.said)
+        r = json.loads((f.runs_dir / pk.run_id / 'receipt.json').read_text()); assert r['state'] == 'failed' and 'waiting' not in r and 'halted' not in r
+
 @test
 def auto_verification_refusal_is_said_once_and_leaves_no_receipt():
     with tmp() as t:
@@ -1693,7 +1774,7 @@ def hotfix_step_runs_the_journaled_apply_and_failures_are_clean():
 BACKUP_STEP = {'verb': 'backup'}
 
 @test
-def backup_step_takes_a_device_backup_first_and_a_failed_one_stops_the_run():
+def backup_step_takes_a_device_backup_first_and_a_failed_one_is_a_warning_not_a_stop():
     steps = [BACKUP_STEP] + HOTFIX_STEP
     did = lambda fake: [e for e in fake.events if e in ('backup', 'hotfix')]
     with tmp() as t:
