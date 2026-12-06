@@ -16,6 +16,7 @@
 #   isle devices onboard <mac>   Mark a device to be onboarded (decision=onboard)
 #   isle devices ignore <mac>    Dismiss a device (decision=ignore)
 #   isle devices forget <mac>    Remove a device from the ledger entirely
+#   isle devices retire <name> [--yes]   Take a machine out of the CORE's device list (device_retire.py)
 #   isle devices relay           Relay this node's pending devices to the core
 #   isle devices accept <json>   (core) Absorb a device relayed by a remote
 #   isle devices check           Machine-readable output (for the manager app)
@@ -239,6 +240,9 @@ Usage:
   isle devices ignore <mac>    Dismiss a device
   isle devices add --ip <ip>   Manually add a firewalled/undetectable device
   isle devices forget <mac>    Remove a device from the ledger
+  isle devices retire <name> [--yes]
+                               Take a machine that left the isle (or an old name) out of
+                               the core's device list; without --yes it only looks
   isle devices relay           (remote) Relay pending devices to the core node
   isle devices serve-relay     (core)   Listen for device relays from remotes
   isle devices accept <json>   (core)   Absorb a device relayed by a remote
@@ -270,6 +274,7 @@ case "$COMMAND" in
     ignore)      cmd_decide "${1:-}" "ignore" ;;
     add)         cmd_add "$@" ;;
     forget)      cmd_forget "${1:-}" ;;
+    retire)      exec python3 "$SCRIPT_DIR/device_retire.py" "$@" ;;
     relay)       cmd_relay ;;
     accept)      cmd_accept "${1:-}" ;;
     serve-relay) cmd_serve_relay "${1:-}" ;;
