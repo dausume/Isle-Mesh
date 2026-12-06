@@ -543,7 +543,7 @@ def describe_step(step):
     if verb == 'hotfix':
         return 'apply hotfix %s (isle hotfix apply; idempotent, backs up what it replaces)' % step['name']
     if verb == 'backup':
-        return 'take a device-backup of this device (isle backup create; the run stops here if it is not complete)'
+        return 'take a device-backup of this device (isle backup create; if it is not complete the run goes on and says so at the end)'
     return 'add module %s to instance %s (isle polari module add, then check it is recorded and online in the backend of that instance)' % (step['module'], step['instance'])
 
 def summary_lines(record, run_id, publications=None):
@@ -861,11 +861,23 @@ def exec_backup(deps, step, e):
     if not deps.journal_allows(args):
         raise Refused(name, 'this CLI has no journaled "backup create" operation (an older installed CLI); update the CLI first')
     code, op = journaled(deps, args)
-    if code: raise Refused(name, 'the device-backup is not complete (exit %d), so nothing after it was started; see: sudo isle backup list' % code, op, 'failed')
+    if code: raise Refused(name, 'the device-backup is not complete (exit %d); see: sudo isle backup list' % code, op, 'failed')
     return op, 'device-backup taken and read back (sudo isle backup list)'
 
 EXECUTORS = {'update-apply': exec_update_apply, 'store-install': exec_store_install, 'module-add': exec_module_add,
              'hotfix': exec_hotfix, 'backup': exec_backup}
+# A step that never stops the run (the owner's ruling 2026-12-06: a release is the release alone, nothing is done beside
+# it; a device-backup that went wrong is a WARNING said at the end). The step is recorded as 'warning' with the reason.
+WARN_ONLY = ('backup',)
+WARNING = 'warning'
+
+def warned(receipt):
+    """The steps of this device's run that went wrong without stopping it."""
+    return [s for s in receipt.data.get('steps', []) if s.get('state') == WARNING]
+
+def say_warnings(deps, receipt, device):
+    for s in warned(receipt):
+        deps.say('WARNING: this release ran on %s WITHOUT a complete device-backup: %s' % (device, s.get('detail') or 'no reason recorded'))
 
 def run_device_steps(deps, receipt, steps, publications, release_id=None):
     """release_id: the id "published" means. On the core it is what the publication produced; on a member it
@@ -889,6 +901,9 @@ def run_device_steps(deps, receipt, steps, publications, release_id=None):
                     pub['manifestSha256'][:12], step['app'], step['manifestSha256'][:12]))
             op, detail = EXECUTORS[step['verb']](deps, step, e)
         except Refused as r:
+            if step['verb'] in WARN_ONLY:
+                receipt.end(e, WARNING, r.why, r.operation)
+                deps.say('WARNING: %s: %s. The release goes on.' % (r.step, r.why)); continue
             receipt.end(e, r.state, r.why, r.operation); raise
         receipt.end(e, 'done', detail, op)
 
@@ -1128,6 +1143,8 @@ def report_fact(runs_dir='/var/lib/isle-mesh/release-runs'):
             or (steps[-1] if steps else {})
         step = str(cur.get('summary') or '')
         if state == 'failed' and cur.get('detail'): step += ': ' + str(cur['detail'])
+        late = next((s for s in steps if s.get('state') == WARNING), None)      # the core's table of the members shows it
+        if state == 'done' and late: step = 'WARNING, no complete device-backup: ' + str(late.get('detail') or '')
         serial = data.get('serial')
         return json.dumps({'runId': str(data.get('runId')), 'serial': serial if type(serial) is int else None, 'state': state,
                            'step': step[:200], 'updatedAt': str(data.get('updatedAt') or datetime.fromtimestamp(mtime / 1e9, timezone.utc).isoformat())},
@@ -1191,7 +1208,8 @@ def wait_for_members(deps, run_id, names, minutes):
 
 def fail(deps, r, device, receipt=None):
     deps.say('REFUSED: %s on %s: %s%s' % (r.step, device, r.why, ' (operation %s)' % r.operation if r.operation else ''))
-    if receipt: receipt.finish(r.state)
+    if receipt:
+        receipt.finish(r.state); say_warnings(deps, receipt, device)
     return 1
 
 def check_expect(deps, pk, expect, step, device):
@@ -1577,6 +1595,7 @@ def run_core(deps, pk, device, submitted_by=None):
     receipt.finish('done')
     shutil.rmtree(receipt.dir / 'packet', ignore_errors=True)    # the core's part is finished
     deps.say('Core %s is done (receipt %s).' % (device, receipt.dir / 'receipt.json'))
+    say_warnings(deps, receipt, device)
     names = approved_members(deps.read_json(receipt.dir / 'run.json')['approval'], device)
     for d in names: deps.say('%s follows on its own timer; to do it now type there: sudo isle release follow' % d)
     return names
@@ -1678,6 +1697,7 @@ def follow_locked(deps, device, yes, auto):
         return code
     receipt.finish('done')
     deps.say('Done on %s (receipt %s).' % (device, receipt.dir / 'receipt.json'))
+    say_warnings(deps, receipt, device)
     trigger_report(deps)
     return 0
 
