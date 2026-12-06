@@ -25,8 +25,8 @@
                        the members the core heard from in the last 24 hours, decided when the run starts
   --verify <url>       one more address that must answer 200 on every device after its steps.  A packet that holds
                        only a set gives no device a step: there each named device asks, and --verify needs --device
-  --backup             every device takes a device-backup before it changes anything (the run stops on a
-                       device whose backup is not complete)
+  --backup             every device takes a device-backup before it changes anything (a backup that is not
+                       complete does not stop the run: the device says so in a warning at the end)
   --agents             the packet also carries the image of the core's agent and of a member's agent with the
                        agent scripts of the commit.  Each is the image the core publishes now plus one layer that
                        holds those scripts; nothing is downloaded from outside the isle (agent_images.py says how,

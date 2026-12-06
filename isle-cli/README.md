@@ -408,7 +408,7 @@ archive per item and `device-backup.json`.
   `before undo --yes`, and by the next `--apply --yes` before anything else.
 - Not built: putting back the isle's own two folders (it needs every isle service of the machine stopped), and
   going back to the kept `before-` data after a restore that succeeded.
-- `isle release run` takes one as a device step: `{"verb": "backup"}`. The run stops there if it is not complete.
+- `isle release run` takes one as a device step: `{"verb": "backup"}`. A device-backup that is not complete does not stop the run (ruling 2026-12-06): the step is recorded as `warning`, the run goes on, and the device says so again in a `WARNING` line at the end; the core's table of the members shows it too.
 
 ### Building the packet of a CLI release
 

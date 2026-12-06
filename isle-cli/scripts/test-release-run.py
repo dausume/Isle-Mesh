@@ -1707,13 +1707,32 @@ def backup_step_takes_a_device_backup_first_and_a_failed_one_stops_the_run():
         assert rr.describe_step(BACKUP_STEP).startswith('take a device-backup of this device')
         f2 = Fake(t); f2.allow_module = True      # a rerun takes no second device-backup
         assert rr.main(['run', str(d), '--yes', '--no-wait'], f2) == 0 and did(f2) == []
-    with tmp() as t:        # not complete: nothing after it is started
+    warnings = lambda fake: [l for l in fake.said if l.startswith('WARNING')]
+    with tmp() as t:        # not complete: a warning, the run goes on, and the warning is said again at the end
         d = make_packet(t, devices={'core1': steps}, publish=False); f = Fake(t); f.allow_module = True; f.backup_rc = 1
-        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 1 and did(f) == ['backup'], f.events
-        assert 'the device-backup is not complete (exit 1)' in refused(f)[0] and 'b' * 32 in refused(f)[0]
-    with tmp() as t:        # an older installed CLI without the journaled verb
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 0 and did(f) == ['backup', 'hotfix'], f.events
+        assert not refused(f) and len(warnings(f)) == 2, f.said
+        assert 'the device-backup is not complete (exit 1)' in warnings(f)[0] and 'The release goes on' in warnings(f)[0]
+        done = next(i for i, l in enumerate(f.said) if l.startswith('Core core1 is done'))
+        assert f.said.index(warnings(f)[1]) > done and 'WITHOUT a complete device-backup' in warnings(f)[1] and 'core1' in warnings(f)[1], f.said
+        pk = rr.load_packet(d); receipt = json.loads((f.runs_dir / pk.run_id / 'receipt.json').read_text()); got = receipt['steps']
+        assert receipt['state'] == 'done' and got[0]['state'] == 'warning' and got[0]['operationId'] == 'b' * 32 and 'exit 1' in got[0]['detail'], got[0]
+        assert got[1]['verb'] == 'hotfix' and got[1]['state'] == 'done', got
+        fact = json.loads(rr.report_fact(str(f.runs_dir)))        # what the core's table of the members shows
+        assert fact['state'] == 'done' and fact['step'].startswith('WARNING, no complete device-backup: the device-backup is not complete'), fact
+        said = Fake(t); said.runs_dir = f.runs_dir; rr.cmd_status(said, pk.run_id)
+        assert any(l.strip().startswith('warning') and 'exit 1' in l for l in said.said), said.said
+    with tmp() as t:        # an older installed CLI without the journaled verb: a warning too, and the next step runs
         d = make_packet(t, devices={'core1': steps}, publish=False); f = Fake(t)
-        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 1 and 'no journaled "backup create"' in refused(f)[0] and did(f) == []
+        f.journal_allows = lambda args: args[:1] != ['backup']
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 0 and did(f) == ['hotfix'], (f.events, f.said)
+        assert 'no journaled "backup create"' in warnings(f)[0] and 'WITHOUT a complete device-backup' in warnings(f)[-1]
+    with tmp() as t:        # a later step fails: the run is refused as before, and the backup warning is still said at the end
+        d = make_packet(t, devices={'core1': steps}, publish=False); f = Fake(t); f.backup_rc = 1
+        f.journal_allows = lambda args: args[:1] == ['backup']
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 1 and 'hotfix' in refused(f)[0], f.said
+        assert f.said.index(warnings(f)[-1]) > f.said.index(refused(f)[0]) and 'WITHOUT a complete device-backup' in warnings(f)[-1]
+    assert 'goes on and says so at the end' in rr.describe_step(BACKUP_STEP)
     for bad in ({'verb': 'backup', 'slot': 'long-term'}, {'verb': 'backup', 'name': 'x'}, {'verb': 'backup', 'to': '/somewhere'}):
         with tmp() as t:    # the step takes no parameter: where it lives and what it holds is the device's own
             d = make_packet(t, devices={'core1': [bad]}, publish=False)
