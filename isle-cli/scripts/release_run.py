@@ -779,7 +779,9 @@ def apt_ready(deps):
 
 def retry_once(deps, name, op, why):
     deps.say('%s; waiting for the backend and apt.isle, then retrying operation %s once' % (why, op[:8]))
-    poll(deps, 'retry ' + op[:8], lambda: modules_ready(deps) + apt_ready(deps), deps.modules_limit)
+    try: poll(deps, 'retry ' + op[:8], lambda: modules_ready(deps) + apt_ready(deps), deps.modules_limit)
+    except Refused as r:        # nothing was tried: the core never became ready.  The automatic follow waits this out.
+        r.operation, r.slow = op, CORE_NOT_READY; raise
     code, _ = journaled(deps, [op], action='retry')
     if code: raise Refused(name, 'update apply failed again on the one retry (exit %d)' % code, op, 'failed')
 
@@ -918,6 +920,30 @@ TIME_FMT = '%Y-%m-%dT%H:%M:%SZ'
 PEM_CERT = re.compile(r'-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----')
 NEEDS = 'sudo isle release follow'
 AUTO_ATTEMPTS = 3
+# An update that stopped while WAITING for an answer is not a failure of the release: nothing is wrong with what was
+# installed, something was slow (release 102, 2026-12-06: the core took more than a minute to take a member's engine
+# registrations, four times in 17 minutes; the member halted and sat until someone typed the follow by hand, while the
+# core answered again minutes later).  The automatic follow does not count such an attempt: the timer tries the same
+# operation again, for WAIT_LIMIT seconds from the first such stop, and halts only then.  The stage is the one the
+# operation journal recorded when the update stopped; the journal does not say WHY a stage stopped, so every stop at one
+# of these stages is taken as a slow answer (a stop there that is a real fault halts too, WAIT_LIMIT later).  After
+# such a stop the timer leaves the device alone for WAIT_PAUSE seconds: a core that is slow is not helped by being asked
+# again at once.
+CORE_NOT_READY = 'core-not-ready'
+WAITING_STAGES = {'provider-readiness': "this device's own instance did not answer as ready in time",
+                  'provider-engines': 'the engine registrations (with the core and with this device\'s instance) did not get through',
+                  CORE_NOT_READY: 'the core (its backend or apt.isle) did not answer as ready in time'}
+WAIT_LIMIT = 3 * 3600
+WAIT_PAUSE = 300
+WAITING = 'waiting'
+
+def slow_answer(deps, r):
+    """The stage, when this refusal is an update that stopped while waiting for an answer and can be tried again; else None."""
+    if getattr(r, 'slow', None): return r.slow
+    if not r.operation: return None
+    status = operation_status(deps, r.operation)
+    stage = status.get('stage')
+    return stage if status.get('state') == 'failed' and status.get('retryable') and stage in WAITING_STAGES else None
 
 def stamp(t): return datetime.fromtimestamp(t, timezone.utc).strftime(TIME_FMT)
 def unstamp(text): return datetime.strptime(text, TIME_FMT).replace(tzinfo=timezone.utc).timestamp()
@@ -1137,12 +1163,14 @@ def report_fact(runs_dir='/var/lib/isle-mesh/release-runs'):
         if best is None: return None
         _, data, mtime = best
         state = data.get('state')
-        state = state if state in ('running', 'done') else 'failed'
+        waiting = state == WAITING and not data.get('halted')       # the core knows running, done and failed: this one is still going
+        state = 'running' if waiting else state if state in ('running', 'done') else 'failed'
         steps = [s for s in data.get('steps') or [] if isinstance(s, dict)]
-        cur = next((s for s in steps if s.get('state') == 'running'), None) or next((s for s in steps if s.get('state') not in ('done', None)), None) \
+        cur = next((s for s in steps if s.get('state') == 'running'), None) or next((s for s in steps if s.get('state') not in ('done', WARNING, None)), None) \
             or (steps[-1] if steps else {})
         step = str(cur.get('summary') or '')
         if state == 'failed' and cur.get('detail'): step += ': ' + str(cur['detail'])
+        if waiting: step = 'waiting, tries again on its own: ' + step
         late = next((s for s in steps if s.get('state') == WARNING), None)      # the core's table of the members shows it
         if state == 'done' and late: step = 'WARNING, no complete device-backup: ' + str(late.get('detail') or '')
         serial = data.get('serial')
@@ -1655,6 +1683,7 @@ def follow_locked(deps, device, yes, auto):
         if not auto: deps.say('Run %s is already completed on %s; nothing to do.' % (run_id[:12], device))
         return 0
     if auto and old and old.get('halted'): return 0
+    if auto and old and old.get('state') == WAITING and 0 < (old.get('waiting') or {}).get('nextTime', 0) - deps.time() <= WAIT_PAUSE: return 0
     try: signed = verify_approval(deps, run, run_id, device)
     except Refused as r: return refuse_quietly_once(deps, device, auto, run_id, r.step, r.why)
     try: Path(deps.runs_dir, 'refused-run.json').unlink()
@@ -1677,14 +1706,15 @@ def follow_locked(deps, device, yes, auto):
         if not yes and not deps.confirm('Run these steps on this device now?'): deps.say('Not confirmed; nothing was changed.'); return 1
     attempts = (old or {}).get('autoAttempts', 0)
     receipt = Receipt(deps, run_id, device, record, run.get('createdAt'), signed['serial'])
-    def halt():
-        receipt.data.update(state='failed', halted=True, needs=NEEDS, finishedAt=deps.now()); receipt.save()
-        deps.say('HALTED: run %s on %s after %d automatic attempts; needs: %s' % (run_id[:12], device, AUTO_ATTEMPTS, NEEDS))
+    def halt(after=None):
+        receipt.data.update(state='failed', halted=True, needs=NEEDS, finishedAt=deps.now()); receipt.data.pop('waiting', None); receipt.save()
+        deps.say('HALTED: run %s on %s after %s; needs: %s' % (run_id[:12], device, after or '%d automatic attempts' % AUTO_ATTEMPTS, NEEDS))
     if auto:
         if attempts >= AUTO_ATTEMPTS: halt(); trigger_report(deps); return 1      # earlier attempts died without finishing
         receipt.data['autoAttempts'] = attempts + 1
     else:
-        receipt.data['autoAttempts'] = 0; receipt.data.pop('halted', None); receipt.data.pop('needs', None)
+        receipt.data['autoAttempts'] = 0
+        for key in ('halted', 'needs', 'waiting'): receipt.data.pop(key, None)
     receipt.save()
     try:
         run_device_steps(deps, receipt, steps, pubs, signed_release)
@@ -1692,9 +1722,22 @@ def follow_locked(deps, device, yes, auto):
             raise Refused('verify', 'a verify check failed (see receipt)', state='failed')
     except Refused as r:
         code = fail(deps, r, device, receipt)
-        if auto and receipt.data['autoAttempts'] >= AUTO_ATTEMPTS: halt()
+        stage = slow_answer(deps, r) if auto else None
+        if stage:
+            wait = receipt.data.get('waiting') or {'since': deps.now(), 'sinceTime': deps.time(), 'tries': 0}
+            wait.update(tries=wait['tries'] + 1, stage=stage, nextTime=deps.time() + WAIT_PAUSE)
+            if deps.time() - wait['sinceTime'] >= WAIT_LIMIT or wait['tries'] > WAIT_LIMIT // WAIT_PAUSE:      # the count: a clock that was set back
+                halt('trying again for %d hours (%s)' % (WAIT_LIMIT // 3600, WAITING_STAGES[stage]))
+            else:       # not counted as one of the automatic attempts: the timer tries the same operation again
+                receipt.data.update(state=WAITING, waiting=wait, autoAttempts=attempts); receipt.save()
+                deps.say('WAITING: run %s on %s is not halted: %s (try %d). The timer tries again on its own in %d minutes, for up to %d hours from the first such stop.'
+                         % (run_id[:12], device, WAITING_STAGES[stage], wait['tries'], WAIT_PAUSE // 60, WAIT_LIMIT // 3600))
+        else:
+            receipt.data.pop('waiting', None); receipt.save()
+            if auto and receipt.data['autoAttempts'] >= AUTO_ATTEMPTS: halt()
         trigger_report(deps)
         return code
+    receipt.data.pop('waiting', None)
     receipt.finish('done')
     deps.say('Done on %s (receipt %s).' % (device, receipt.dir / 'receipt.json'))
     say_warnings(deps, receipt, device)
@@ -1709,7 +1752,10 @@ def cmd_status(deps, run_id=None):
     for rid in ids:
         r = deps.read_json(root / rid / 'receipt.json')
         if not r: deps.say('Run %s: no receipt on this device' % rid[:12]); continue
-        deps.say('Run %s on %s: %s%s%s' % (rid[:12], r['device'], r['state'], ' (HALTED, needs: %s)' % r.get('needs') if r.get('halted') else '',
+        wait = r.get('waiting') if r.get('state') == WAITING and isinstance(r.get('waiting'), dict) else None
+        deps.say('Run %s on %s: %s%s%s%s' % (rid[:12], r['device'], r['state'], ' (HALTED, needs: %s)' % r.get('needs') if r.get('halted') else '',
+                                         ' (not halted: %s; try %s since %s; the timer tries again on its own, for up to %d hours)'
+                                         % (WAITING_STAGES.get(wait.get('stage'), 'an answer did not come in time'), wait.get('tries'), wait.get('since'), WAIT_LIMIT // 3600) if wait else '',
                                        ', packet offered by %s' % r['submittedBy'] if r.get('submittedBy') else ''))
         for s in r['steps']:
             deps.say('  %-8s %s%s%s' % (s['state'], s['summary'], ' [op %s]' % s['operationId'] if s.get('operationId') else '', ' - ' + s['detail'] if s.get('detail') else ''))
@@ -1743,7 +1789,8 @@ HELP = """isle release - one reviewed release across the isle (slice 2)
         wait until served, run own steps, sign the approval, announce, then wait (default 30 min) for the approved
         members to report. Exit 0 all done, 1 any failed, 3 some still pending.
   sudo isle release follow [--yes] [--auto]   member: verify the signed approval, then run this device's steps;
-        --auto is what isle-release-follow.timer runs (no prompt, quiet when there is nothing to do, halts after 3 failures)
+        --auto is what isle-release-follow.timer runs (no prompt, quiet when there is nothing to do, halts after 3 failures;
+        an update that only stopped waiting for an answer is not counted: it is tried again, 5 minutes apart, for up to 3 hours first)
   isle release status [run-id]                per step state and operation id; on the core also the member table
   isle release devices [--table]              read-only, any machine: the release the isle is on, and for every machine
         the isle CLI it has installed, when it last reported, and whether it is current, behind, quiet or away.
