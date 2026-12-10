@@ -12,6 +12,9 @@ ExecStartPre=/bin/bash /usr/share/isle-mesh/isle-cli/scripts/hosts-reconcile.sh
 ExecStart=/usr/bin/python3 /usr/share/isle-mesh/isle-cli/scripts/capabilities.py status --periodic --publish https://api.polari.isle
 # Engine errors remain visible in the journal but must not suppress device reports.
 ExecStartPost=-/usr/bin/python3 /usr/share/isle-mesh/isle-cli/scripts/engine_sync.py
+# What this device runs, to the core's Polari topology (a TopologyObservation): posted once the containers have
+# settled after an update, then only on a change or the six-hour heartbeat (topology_report.py says why).
+ExecStartPost=-/usr/bin/python3 /usr/share/isle-mesh/isle-cli/scripts/topology_report.py --periodic --publish https://api.polari.isle
 Nice=15
 CPUQuota=20%
 MemoryMax=128M
