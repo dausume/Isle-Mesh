@@ -1,0 +1,13 @@
+# baybe-engines: the BayBE worker of experiment_optimization. One fixed call (the next batch of experiments for a
+# campaign), stateless, no arbitrary code. The image name below is a placeholder; `isle store build` writes the built
+# name in its place.
+# PIN-AT-BUILD (this marker line is dropped from built output)
+services:
+  baybe-engines:
+    image: baybe-engines/baybe-engines:PIN-AT-BUILD
+    restart: unless-stopped
+    mem_limit: 2000m
+    cpus: 2.0
+    pids_limit: 256
+    environment:
+      WORKER_KEEPALIVE_S: "20"
