@@ -414,6 +414,45 @@ class Build(unittest.TestCase):
                 self.assertIn(more[0] + ' is for a release, which needs --previous <dir>', self.io.text())
                 self.assertFalse(self.io.calls); self.assertFalse(self.out.exists())
 
+    # ---- placements of Polari instances
+    def test_placements_alone_become_a_packet_that_holds_steps_and_nothing_else(self):
+        os.unlink(self.io.root_ca)                                     # no package is built, so the isle's root is not needed
+        status = rb.main([str(self.out), '--device', 'core1', '--device', 'member1', '--verify', 'https://api.mech.isle/api/health',
+                          '--instance-deploy', 'core1:mech:islemesh,mod_a,mod_b', '--instance-deploy', 'member1:shop:islemesh,mod_c:backend'], self.io)
+        self.assertEqual(status, 0, self.io.text())
+        pk = rr.load_packet(self.out / 'packet')
+        self.assertEqual(pk.doc, {'schemaVersion': 1, 'name': 'placement-mech-shop', 'publish': [], 'verify': [{'url': 'https://api.mech.isle/api/health', 'expectStatus': 200}],
+                                  'devices': {'core1': [{'verb': 'instance-deploy', 'instance': 'mech', 'modules': ['islemesh', 'mod_a', 'mod_b']}],
+                                              'member1': [{'verb': 'instance-deploy', 'instance': 'shop', 'modules': ['islemesh', 'mod_c'], 'role': 'backend'}]}})
+        self.assertEqual(sorted(os.listdir(self.out / 'packet')), ['SHA256SUMS', 'release-run.json'])
+        self.assertFalse([argv for argv, _ in self.io.calls if argv[0] in ('git', 'bash', 'tar')], 'placements alone build nothing')
+        text = self.io.text()
+        for words in ('core1 deploys the Polari instance mech (both) with 3 module(s), started once', 'waits up to 735 s',
+                      'requirements are not switched on with it', 'No package of the isle is in it', '--expect ' + pk.run_id): self.assertIn(words, text)
+
+    def test_a_release_can_carry_placements_after_its_other_steps(self):
+        self.assertEqual(self.build('--device', 'core1', '--backup', '--module-add', 'core1:polari-x:mod_z',
+                                    '--instance-deploy', 'core1:mech:islemesh,mod_a'), 0, self.io.text())
+        steps = rr.load_packet(self.out / 'packet').doc['devices']['core1']
+        self.assertEqual([step['verb'] for step in steps], ['backup', 'update-apply', 'module-add', 'instance-deploy'])
+        self.assertEqual(steps[2]['module'], 'mod_z')                 # a module name with an underscore is a module name
+        self.assertIn('core1 deploys the Polari instance mech', self.io.text())
+
+    def test_placements_are_refused_before_anything_is_written(self):
+        for words, value in (('wants <device>:<instance>:<module,module,...>[:<role>]', 'core1:mech'),
+                             ('wants <device>:<instance>:<module,module,...>[:<role>]', 'core1:mech:a:both:more'),
+                             ('which this packet does not name', 'other:mech:islemesh'),
+                             ('role must be one of', 'core1:mech:islemesh:all'),
+                             ('a frontend alone needs backendUrl', 'core1:mech:islemesh:frontend'),
+                             ('different module names', 'core1:mech:islemesh,islemesh'),
+                             ('instance', 'core1:Mech:islemesh')):
+            self.io = Fake(self.tmp)
+            self.assertEqual(rb.main([str(self.out), '--device', 'core1', '--instance-deploy', value], self.io), 1, self.io.text())
+            self.assertIn('REFUSED', self.io.text()); self.assertIn(words, self.io.text()); self.assertFalse(self.out.exists(), value)
+        self.io = Fake(self.tmp)
+        self.assertEqual(rb.main([str(self.out), '--device', 'core1', '--instance-deploy', 'core1:mech:a', '--instance-deploy', 'core1:mech:b'], self.io), 1)
+        self.assertIn('puts the instance mech on core1 twice', self.io.text()); self.assertFalse(self.out.exists())
+
     def test_help_and_the_release_verb_reach_it(self):
         io = Fake(self.tmp)
         self.assertEqual(rb.main(['help'], io), 0)

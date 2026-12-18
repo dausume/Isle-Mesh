@@ -230,6 +230,15 @@ class Fake(rr.Deps):
                 if self.runtime_published: self.notice['runtimes'] = copy.deepcopy(self.runtime_published)
                 if run: self.notice['run'] = run
             return 0, 'ok\n'
+        if 'operations.py run polari instance deploy' in joined:
+            self.events.append('instance-deploy'); self.deploy_argv = list(argv[3:])
+            opt = dict(zip(argv[6::2], argv[7::2]))
+            if getattr(self, 'deploy_writes', True):
+                base = self.polari_dir / opt['--name']
+                self.files[str(base / 'deployment.json')] = {'name': opt['--name'], 'role': opt['--role'], 'modules': opt['--modules'],
+                                                             'backend_url': opt.get('--backend-url') or 'https://api.%s.isle' % opt['--name']}
+                self.texts[str(base / 'docker-compose.yml')] = 'POLARI_MODULES=' + getattr(self, 'deploy_compose', opt['--modules']) + '\n'
+            return getattr(self, 'deploy_rc', 0), ('Operation: ' + 'a' * 32 + '\n') if getattr(self, 'deploy_op', True) else ''
         if 'operations.py run polari module add' in joined:
             self.events.append('module-add'); self.module_argv = list(argv[3:])
             mod, inst = argv[6], argv[8]
@@ -262,6 +271,7 @@ class Fake(rr.Deps):
             return rc, 'Operation: ' + 'd' * 32 + '\n'
         if 'operations.py retry' in joined:
             self.events.append('retry')
+            if hasattr(self, 'deploy_retry_rc'): self.retry_argv = list(argv); return self.deploy_retry_rc, 'Operation: ' + 'a' * 32 + '\n'
             rc = self.update_rcs.pop(0)
             return rc, 'Operation: ' + 'd' * 32 + '\n'
         if 'operations.py status' in joined:
@@ -1736,6 +1746,100 @@ def module_add_refuses_when_nothing_would_survive_an_update():
     with tmp() as t:        # an older installed CLI refuses by the journal allowlist
         d, f = module_world(t); f.allow_module = False
         assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 1 and 'no journaled' in refused(f)[0] and 'module-add' not in f.events
+
+# ---- instance-deploy
+DEPLOY_STEP = [{'verb': 'instance-deploy', 'instance': 'mech', 'modules': ['islemesh', 'mod_a', 'mod_b']}]
+def deploy_world(t, step=None, **kw):
+    d = make_packet(t, devices={'core1': step or DEPLOY_STEP}, publish=False); f = Fake(t); f.allow_module = True
+    for key, value in kw.items(): setattr(f, key, value)
+    return d, f
+
+@test
+def instance_deploy_shape_is_closed():
+    bad = [{'verb': 'instance-deploy', 'instance': 'mech'},                                              # no modules
+           {'verb': 'instance-deploy', 'instance': 'mech', 'modules': 'islemesh,mod_a'},                 # a list, not a string
+           {'verb': 'instance-deploy', 'instance': 'mech', 'modules': []},
+           {'verb': 'instance-deploy', 'instance': 'mech', 'modules': ['a', 'a']},
+           {'verb': 'instance-deploy', 'instance': 'mech', 'modules': ['a b']},
+           {'verb': 'instance-deploy', 'instance': 'Mech', 'modules': ['a']},
+           {'verb': 'instance-deploy', 'instance': 'mech', 'modules': ['a'], 'role': 'all'},
+           {'verb': 'instance-deploy', 'instance': 'mech', 'modules': ['a'], 'role': 'frontend'},        # a frontend alone names its backend
+           {'verb': 'instance-deploy', 'instance': 'mech', 'modules': ['a'], 'frontendOrigin': 'http://mech.isle'},
+           {'verb': 'instance-deploy', 'instance': 'mech', 'modules': ['a'], 'backendUrl': 'https://api.mech.example'},
+           {'verb': 'instance-deploy', 'instance': 'mech', 'modules': ['a'], 'memory': '4g'}]            # closed: no key it does not know
+    for step in bad:
+        try: rr.validate_step(step, 'x')
+        except rr.PacketError: continue
+        raise AssertionError('taken: %r' % step)
+    for step in (DEPLOY_STEP[0], dict(DEPLOY_STEP[0], role='backend', frontendOrigin='https://shop.isle'),
+                 dict(DEPLOY_STEP[0], role='frontend', backendUrl='https://api.mech.isle')):
+        rr.validate_step(step, 'x')
+    assert 'with 3 module(s): islemesh, mod_a, mod_b' in rr.describe_step(DEPLOY_STEP[0]) and rr.step_name(DEPLOY_STEP[0]) == 'instance-deploy mech'
+
+@test
+def instance_deploy_starts_once_with_the_whole_list_and_checks_every_module():
+    with tmp() as t:
+        d, f = deploy_world(t)
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 0, f.said
+        assert f.argv.count(['python3', str(f.scripts / 'operations.py'), 'run', 'polari', 'instance', 'deploy', '--name', 'mech', '--modules',
+                             'islemesh,mod_a,mod_b', '--role', 'both', '--frontend-origin', 'https://mech.isle']) == 1, f.argv
+        assert f.events.count('instance-deploy') == 1 and 'retry' not in f.events
+        asked = [u for u, _ in f.http_log if u.endswith('/api/modules/status')]
+        assert asked and set(asked) == {'https://api.mech.isle/api/modules/status'}, asked       # its own backend, not the core's
+        f2 = Fake(t); f2.allow_module = True                                                     # a rerun skips the finished step
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f2) == 0 and 'instance-deploy' not in f2.events
+    with tmp() as t:        # a backend alone keeps the frontend origin of the deploy unless the packet names one
+        d, f = deploy_world(t, [dict(DEPLOY_STEP[0], role='backend')])
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 0 and '--frontend-origin' not in f.deploy_argv, f.deploy_argv
+    with tmp() as t:        # one module of the list never comes online: the others being online is not the answer
+        d, f = deploy_world(t, modules_stuck=('mod_b',))
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 1 and '1 of 3 module(s) not online yet: mod_b' in refused(f)[0], refused(f)
+    with tmp() as t:        # the wait is sized to the list: 600 s and 45 s a module
+        d, f = deploy_world(t, modules_ok_after=700)
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 0, f.said
+        d2, f2 = deploy_world(t + '/b', modules_ok_after=600 + 45 * 3 + 60)
+        assert rr.main(['run', str(d2), '--yes', '--no-wait'], f2) == 1 and 'instance mech ready' in refused(f2)[0] and 'a' * 32 in ''.join(f2.said)
+
+@test
+def instance_deploy_that_gave_up_on_health_is_waited_for_and_finished_by_the_same_operation():
+    with tmp() as t:        # the deploy's own 300 s health wait ran out; the instance comes up later
+        d, f = deploy_world(t, deploy_rc=1, deploy_retry_rc=0, modules_ok_after=400)
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 0, f.said
+        assert f.events.count('instance-deploy') == 1 and f.events.count('retry') == 1 and f.retry_argv[-2:] == ['retry', 'a' * 32], f.events
+        assert f.events.index('instance-deploy') < f.events.index('retry') and any('ended without success' in l for l in f.said)
+    with tmp() as t:        # ... and the retry fails too
+        d, f = deploy_world(t, deploy_rc=1, deploy_retry_rc=1)
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 1 and 'did not finish on the one retry' in refused(f)[0]
+    with tmp() as t:        # it failed before it wrote anything: nothing to wait for
+        d, f = deploy_world(t, deploy_rc=1, deploy_writes=False)
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 1 and 'left no deployment.json' in refused(f)[0] and 'retry' not in f.events
+    with tmp() as t:        # it failed and never came up
+        d, f = deploy_world(t, deploy_rc=1, deploy_retry_rc=0, modules_ok_after=10 ** 6)
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 1 and 'instance mech ready' in refused(f)[0] and 'retry' not in f.events
+
+@test
+def instance_deploy_refuses_what_it_cannot_stand_behind():
+    with tmp() as t:        # the name is taken by another composition: refused before anything changes
+        d, f = deploy_world(t)
+        f.files[str(f.polari_dir / 'mech' / 'deployment.json')] = {'name': 'mech', 'role': 'both', 'modules': 'islemesh', 'backend_url': 'https://api.mech.isle'}
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 1 and 'is on this device already' in refused(f)[0] and 'instance-deploy' not in f.events
+    with tmp() as t:        # the same instance, already there with exactly this list: the deploy is run again (it changes nothing) and checked
+        d, f = deploy_world(t)
+        f.files[str(f.polari_dir / 'mech' / 'deployment.json')] = {'name': 'mech', 'role': 'both', 'modules': 'islemesh,mod_a,mod_b', 'backend_url': 'https://api.mech.isle'}
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 0 and f.events.count('instance-deploy') == 1, f.said
+    with tmp() as t:        # the compose file does not carry the list
+        d, f = deploy_world(t, deploy_compose='islemesh')
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 1 and 'POLARI_MODULES of mech is not the list' in refused(f)[0]
+    with tmp() as t:        # an older installed CLI refuses by the journal allowlist
+        d, f = deploy_world(t); f.allow_module = False
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 1 and 'no journaled "polari instance deploy"' in refused(f)[0] and 'instance-deploy' not in f.events
+
+@test
+def instance_deploy_spelling_is_one_the_journal_takes():
+    import operations
+    for step in (DEPLOY_STEP[0], dict(DEPLOY_STEP[0], role='backend', frontendOrigin='https://shop.isle'),
+                 dict(DEPLOY_STEP[0], role='frontend', backendUrl='https://api.mech.isle')):
+        assert operations.request(rr.instance_deploy_args(step)) == rr.instance_deploy_args(step)
 
 # ---- hotfix
 HOTFIX_STEP = [{'verb': 'hotfix', 'name': 'storage-units'}]
