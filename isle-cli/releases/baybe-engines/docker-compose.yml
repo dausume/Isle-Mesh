@@ -9,3 +9,5 @@ services:
     mem_limit: 2000m
     cpus: 2.0
     pids_limit: 256
+    environment:
+      WORKER_KEEPALIVE_S: "20"

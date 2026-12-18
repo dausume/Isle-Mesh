@@ -25,8 +25,12 @@ worker caps the problem size by `WORKER_MAX_CANDIDATES`, `WORKER_MAX_MEASUREMENT
 
 ## Long requests
 
-The agent drops a proxied request that sends no byte for 60 s, and this worker writes nothing until the
-recommendation is computed (it has no keep-alive, unlike esp-engines). Measured on the built image with 2 CPUs
-(2026-12-18, a 315-point space, batch of 3): no measurements 0.1 s, 20 measurements 4 s, 200 measurements 15 s,
-1000 measurements 38 s. So a campaign of a few thousand measurements will be dropped through the isle name until the
-worker gains a keep-alive. Memory held after those calls: 490 MiB.
+The agent drops a proxied request that sends no byte for 60 s. The worker keeps a long recommendation alive by
+writing one space every `WORKER_KEEPALIVE_S` seconds (20), then the JSON; a refusal that comes late is in the body
+(`ok` false). Measured on the built image with 2 CPUs (2026-12-18, a 315-point space, batch of 3): no measurements
+0.1 s, 20 measurements 4 s, 200 measurements 15 s, 1000 measurements 38 s; with the interval set to 5 s a 34 s request
+sent 5 spaces before its answer. Memory held after those calls: 490 MiB.
+
+## Not checked
+
+A request longer than 60 s through the isle name itself (the agent in the path).
