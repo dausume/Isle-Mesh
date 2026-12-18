@@ -26,6 +26,8 @@
 # Packet kinds: publish dependencies (apt-repo publish --only-dependencies), runtime (update publish-runtime), debs (apt-repo
 # publish --from), catalog (store publish), in that fixed order, from a root-owned copy of the packet; update-apply may name "published". Steps: update-apply, store-install, module-add,
 # hotfix {name} (isle hotfix apply <name> --yes on that device; the device's own CLI decides whether it knows the name).
+# instance-deploy {instance, modules[, role, frontendOrigin, backendUrl]} (isle polari instance deploy --name <instance> --modules <the whole
+# list>, started once; the run waits until every module of the list is online in the instance's own backend, with a limit sized to the list).
 set -u
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 case "${1:-help}" in

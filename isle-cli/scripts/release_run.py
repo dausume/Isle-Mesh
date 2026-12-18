@@ -84,6 +84,10 @@ class Deps:
     poll_interval = 15
     modules_limit = 300
     instance_limit = 600     # a member's Polari instance starts again with its modules: about 250 s on the smallest member
+    # instance-deploy: a new instance prepares itself before it listens, longer with every module switched on. Measured
+    # 2026-12-18 on 4 CPUs: 6 modules 60 s, 27 modules 350 s, 40 modules 875 s. 600 + 45 a module leaves about twice that.
+    deploy_limit = 600
+    deploy_limit_per_module = 45
     runs_dir = Path('/var/lib/isle-mesh/release-runs')
     ca_dir = Path('/etc/isle-mesh/ca')
     approval_dir = Path('/etc/isle-mesh/ca/release-approval')
@@ -257,9 +261,16 @@ STEP_KEYS = {
     'store-install': ({'verb', 'app', 'version', 'manifestSha256', 'expectImageDigest'},
                       {'verb', 'app', 'version', 'manifestSha256'}),
     'module-add': ({'verb', 'instance', 'module'}, {'verb', 'instance', 'module'}),
+    'instance-deploy': ({'verb', 'instance', 'modules', 'role', 'frontendOrigin', 'backendUrl'}, {'verb', 'instance', 'modules'}),
     'hotfix': ({'verb', 'name'}, {'verb', 'name'}),
     'backup': ({'verb'}, {'verb'}),
 }
+
+#: instance-deploy: the names `isle polari instance deploy` takes (polari.sh, polari-component-config.py)
+INSTANCE = re.compile(r'[a-z0-9][a-z0-9-]{0,40}\Z')
+MODULE = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]{0,127}\Z')
+ROLES = ('both', 'backend', 'frontend')
+MODULES_MOST = 200
 
 def validate_step(step, where):
     if not isinstance(step, dict) or step.get('verb') not in STEP_KEYS:
@@ -279,8 +290,23 @@ def validate_step(step, where):
         _match(step['name'], NAME, where + ' name')
     elif verb == 'backup':
         pass        # no parameters: what a device-backup holds and where it lives is decided on the device that takes it
+    elif verb == 'instance-deploy':
+        # A Polari instance with its WHOLE module list, started once. The list is what the instance runs: a module's
+        # requirements are not switched on with it, so the packet names every one.
+        _match(step['instance'], INSTANCE, where + ' instance')
+        modules = step['modules']
+        if not isinstance(modules, list) or not modules or len(set(modules)) != len(modules) or len(modules) > MODULES_MOST:
+            raise PacketError('%s modules must be a list of 1 to %d different module names' % (where, MODULES_MOST))
+        for module in modules: _match(module, MODULE, where + ' modules')
+        role = step.get('role', 'both')
+        if role not in ROLES: raise PacketError('%s role must be one of %s' % (where, ', '.join(ROLES)))
+        for key in ('frontendOrigin', 'backendUrl'):
+            if key in step: check_url(step[key], where + ' ' + key)
+        if role == 'frontend' and 'backendUrl' not in step:
+            raise PacketError('%s: a frontend alone needs backendUrl, the backend it shows' % where)
     else:
-        _match(step['instance'], NAME, where + ' instance'); _match(step['module'], NAME, where + ' module')
+        # a module name may carry an underscore (buildings_homes, uno_core_demo): the journal's own rule, not the rule of an app name
+        _match(step['instance'], NAME, where + ' instance'); _match(step['module'], MODULE, where + ' module')
 
 def validate_doc(doc):
     """Closed schema for release-run.json. Raises PacketError on the first problem."""
@@ -544,6 +570,11 @@ def describe_step(step):
         return 'apply hotfix %s (isle hotfix apply; idempotent, backs up what it replaces)' % step['name']
     if verb == 'backup':
         return 'take a device-backup of this device (isle backup create; if it is not complete the run goes on and says so at the end)'
+    if verb == 'instance-deploy':
+        role = step.get('role', 'both')
+        what = {'both': 'Polari instance %s', 'backend': 'the backend of Polari instance %s', 'frontend': 'the frontend of Polari instance %s'}[role] % step['instance']
+        return 'deploy %s with %d module(s): %s (isle polari instance deploy, started once with the whole list, then check each module is online in its backend)' % (
+            what, len(step['modules']), ', '.join(step['modules']))
     return 'add module %s to instance %s (isle polari module add, then check it is recorded and online in the backend of that instance)' % (step['module'], step['instance'])
 
 def summary_lines(record, run_id, publications=None):
@@ -747,7 +778,8 @@ def installed_release_ok(deps, step, op):
                 instance, ', '.join(i[:19] for i in images) or 'nothing'), op, 'failed')
 
 def step_name(step):
-    return (step['verb'] + ' ' + (step.get('app') or step.get('releaseId', '')[:12] or step.get('module', '') or step.get('name', ''))).rstrip()
+    return (step['verb'] + ' ' + (step.get('app') or step.get('releaseId', '')[:12] or step.get('module', '') or step.get('name', '')
+                                  or step.get('instance', ''))).rstrip()
 
 def exec_store_install(deps, step, e):
     name = step_name(step)
@@ -846,6 +878,71 @@ def exec_module_add(deps, step, e):
     poll(deps, 'modules ready', lambda: modules_ready(deps, api, module), deps.instance_limit)
     return op, 'added module %s to %s (recorded in deployment.json and the compose file; online at %s)' % (module, instance, api)
 
+def instance_deploy_args(step):
+    """The one spelling of the deploy this step means (the journal keeps it for a retry)."""
+    name, role = step['instance'], step.get('role', 'both')
+    args = ['polari', 'instance', 'deploy', '--name', name, '--modules', ','.join(step['modules']), '--role', role]
+    if 'frontendOrigin' in step or role != 'backend':
+        args += ['--frontend-origin', step.get('frontendOrigin') or 'https://%s.isle' % name]   # its own pages, unless the packet names others
+    if 'backendUrl' in step: args += ['--backend-url', step['backendUrl']]
+    return args
+
+def instance_missing(deps, api, modules):
+    """What the instance's own backend does not yet say: it is up, and every module of the list is online."""
+    missing = modules_ready(deps, api)
+    if missing: return missing
+    status, body = deps.http(api + '/api/modules/status')
+    try: rows = json.loads(body).get('modules') if status == 200 else None
+    except ValueError: rows = None
+    if not isinstance(rows, dict): return ['%s lists no modules yet' % api]
+    late = [m for m in modules if not (isinstance(rows.get(m), dict) and rows[m].get('status') == 'online')]
+    return ['%d of %d module(s) not online yet: %s' % (len(late), len(modules), ', '.join(late[:6]) + (' ...' if len(late) > 6 else ''))] if late else []
+
+def exec_instance_deploy(deps, step, e):
+    """isle polari instance deploy through the journal: one start with the whole module list.
+
+    The deploy itself waits 300 s for the instance's health, and an instance with many modules needs longer before it
+    listens (measured 2026-12-18: 27 modules, 350 s). So a deploy that ends without success is not the end here: when it
+    left the instance recorded with exactly this role and these modules, the step waits for the backend with a limit
+    sized to the list, and then has the SAME operation finish what it had not reached (isle operation retry)."""
+    name, instance, role, csv = step_name(step), step['instance'], step.get('role', 'both'), ','.join(step['modules'])
+    args = instance_deploy_args(step)
+    if not deps.journal_allows(args):
+        raise Refused(name, 'this CLI has no journaled "polari instance deploy" operation (an older installed CLI); update the CLI first')
+    base = Path(deps.polari_dir) / instance
+    same = lambda record: isinstance(record, dict) and record.get('role') == role and record.get('modules') == csv
+    record = deps.read_json(base / 'deployment.json')
+    if isinstance(record, dict) and not same(record):
+        raise Refused(name, 'instance %s is on this device already as %s with the modules %s, and this step means %s with %s. An instance that '
+                            'exists is changed by module steps, or the new one gets another name; nothing was changed'
+                      % (instance, record.get('role'), record.get('modules'), role, csv))
+    code, op = journaled(deps, args)
+    record = deps.read_json(base / 'deployment.json')
+    if not same(record):
+        raise Refused(name, 'instance deploy %s (exit %d) and left no deployment.json of %s with this role and these modules'
+                      % ('failed' if code else 'ended', code, instance), op, 'failed')
+    if role == 'frontend':
+        if code: raise Refused(name, 'instance deploy failed (exit %d)' % code, op, 'failed')
+        return op, 'deployed the frontend of %s (recorded in deployment.json)' % instance
+    try: api = check_url(str(record.get('backend_url') or '').rstrip('/'), 'backend_url')
+    except PacketError: raise Refused(name, 'deployment.json of %s names no backend of its own (backend_url), so nothing could say it came up' % instance, op, 'failed')
+    compose = deps.read_text(base / 'docker-compose.yml')
+    if compose is None or compose_modules(compose) != csv:
+        raise Refused(name, 'POLARI_MODULES of %s is not the list of this step after the deploy' % instance, op, 'failed')
+    if code: deps.say('instance deploy ended without success (exit %d); it waits 300 s for health, and %d modules may need longer. '
+                      'Waiting for the backend of %s, then operation %s finishes what it had not reached'
+                      % (code, len(step['modules']), instance, (op or '')[:8] or 'of the deploy'))
+    limit = deps.deploy_limit + deps.deploy_limit_per_module * len(step['modules'])
+    try: poll(deps, 'instance %s ready' % instance, lambda: instance_missing(deps, api, step['modules']), limit)
+    except Refused as r:
+        r.operation = r.operation or op; raise
+    if code:
+        if not op: raise Refused(name, 'instance deploy failed (exit %d) and gave no operation id, so it cannot be finished' % code)
+        again, _ = journaled(deps, [op], action='retry')
+        if again: raise Refused(name, 'the instance is up, but its deploy did not finish on the one retry (exit %d)' % again, op, 'failed')
+    return op, 'deployed instance %s with %d module(s), each online at %s (recorded in deployment.json and the compose file)' % (
+        instance, len(step['modules']), api)
+
 def exec_hotfix(deps, step, e):
     """isle hotfix apply <name> --yes through the journal. Exit 0 covers both "applied" and "nothing to do"."""
     name, fix = step_name(step), step['name']
@@ -867,7 +964,7 @@ def exec_backup(deps, step, e):
     return op, 'device-backup taken and read back (sudo isle backup list)'
 
 EXECUTORS = {'update-apply': exec_update_apply, 'store-install': exec_store_install, 'module-add': exec_module_add,
-             'hotfix': exec_hotfix, 'backup': exec_backup}
+             'instance-deploy': exec_instance_deploy, 'hotfix': exec_hotfix, 'backup': exec_backup}
 # A step that never stops the run (the owner's ruling 2026-12-06: a release is the release alone, nothing is done beside
 # it; a device-backup that went wrong is a WARNING said at the end). The step is recorded as 'warning' with the reason.
 WARN_ONLY = ('backup',)

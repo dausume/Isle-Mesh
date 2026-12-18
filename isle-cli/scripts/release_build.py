@@ -5,8 +5,12 @@
                      [--dependencies <set dir>] [--device <name>]... [--verify <url>]... [--backup]
                      [--agents] [--runtime-image <container>=<image>]... [--all-images] [--runtime-archives <dir>]
                      [--module-add <device>:<instance>:<module>]... [--store-app <device>:<folder>]...
+                     [--instance-deploy <device>:<instance>:<module,module,...>[:<role>]]...
   isle release build <out-dir> --dependencies <set dir> [--device <name>]... [--verify <url>]...
   isle release build <out-dir> --store-app <device>:<folder>... [--device <name>]... [--verify <url>]...
+                     [--instance-deploy ...]...
+  isle release build <out-dir> --instance-deploy <device>:<instance>:<module,module,...>[:<role>]...
+                     [--device <name>]... [--verify <url>]...
 
   <out-dir>            made by this command; it must not exist yet, or be empty
   --previous <dir>     the folder `members` of the build before this one.  Its packages give the next version
@@ -42,6 +46,13 @@
                        after its update, the device adds the module to its Polari instance (`isle polari module
                        add <module> --to <instance>`, recorded so that it stays through later updates).  The run
                        stops on that device when the module is not recorded afterwards
+  --instance-deploy <device>:<instance>:<module,module,...>[:<role>]
+                       after its other steps, the device deploys a Polari instance of that name with the WHOLE
+                       module list, started once (`isle polari instance deploy --name <instance> --modules ...`),
+                       and the run waits until every module of the list is online in the instance's own backend.
+                       <role> is both (the default), backend or frontend.  The list is what the instance runs: a
+                       module's requirements are not switched on with it, so name every one.  Alone, without
+                       --previous, it makes a packet of placements and nothing else: no package, no image
   --store-app <device>:<folder>
                        the packet carries a store app, and the device installs it after its other steps.  <folder>
                        is what `isle store build` left (store_apps.py).  The core publishes the app as a step of the
@@ -103,9 +114,11 @@ BUILD_ENV = {'DPKG_DEB_THREADS_MAX': '1', 'DPKG_DEB_COMPRESSOR_TYPE': 'zstd', 'D
 USAGE = ('usage: isle release build <out-dir> --previous <dir> [--source <checkout>] [--commit <ref>] '
          '[--combined-builder <file>] [--dependencies <set dir>] [--device <name>]... [--verify <url>]... [--backup] '
          '[--agents] [--runtime-image <container>=<image>]... [--all-images] [--runtime-archives <dir>] '
-         '[--module-add <device>:<instance>:<module>]... [--store-app <device>:<folder>]...\n'
+         '[--module-add <device>:<instance>:<module>]... [--store-app <device>:<folder>]... '
+         '[--instance-deploy <device>:<instance>:<module,module,...>[:<role>]]...\n'
          '       isle release build <out-dir> --dependencies <set dir> [--device <name>]... [--verify <url>]...\n'
-         '       isle release build <out-dir> --store-app <device>:<folder>... [--device <name>]... [--verify <url>]...')
+         '       isle release build <out-dir> --store-app <device>:<folder>... [--device <name>]... [--verify <url>]... [--instance-deploy ...]...\n'
+         '       isle release build <out-dir> --instance-deploy <device>:<instance>:<module,module,...>[:<role>]... [--device <name>]... [--verify <url>]...')
 FIRST_PARTY = re.compile(r'(?:isle|polari)-')     # the packages the core's release is read from; never part of a set
 
 
@@ -256,7 +269,7 @@ def module_steps(values, devices):
     out = {}
     for value in values:
         parts = value.split(':')
-        if len(parts) != 3 or not all(rr.NAME.fullmatch(part) for part in parts):
+        if len(parts) != 3 or not all(rule.fullmatch(part) for rule, part in zip((rr.NAME, rr.NAME, rr.MODULE), parts)):
             raise Refused('--module-add wants <device>:<instance>:<module>, not %r' % value)
         device, instance, module = parts
         if devices and device not in devices:
@@ -267,17 +280,44 @@ def module_steps(values, devices):
     return out
 
 
-def apps_plan(apps, devices, verify):
-    """A packet that holds store apps and nothing else: the core publishes them, and a device has the installs
-    that name it.  A check without a device is asked of every device that has a step."""
-    doc = {'schemaVersion': 1, 'name': ('store-apps-' + '-'.join(app['name'] for app in apps['apps']))[:80], 'publish': store_apps.publish(apps),
+def instance_steps(values, devices):
+    """['device:instance:m1,m2[:role]', ...] -> {device: [the instance-deploy steps]}.  Refused: a device the packet
+    does not name, one instance name twice on a device, and whatever the step itself refuses (rr.validate_step)."""
+    out = {}
+    for value in values:
+        parts = value.split(':')
+        if len(parts) not in (3, 4) or not all(parts):
+            raise Refused('--instance-deploy wants <device>:<instance>:<module,module,...>[:<role>], not %r' % value)
+        device, instance, modules = parts[:3]
+        if not rr.NAME.fullmatch(device): raise Refused('--instance-deploy: %r is not the name of a device' % device)
+        if devices and device not in devices:
+            raise Refused('--instance-deploy names the device %s, which this packet does not name (--device %s)' % (device, device))
+        step = {'verb': 'instance-deploy', 'instance': instance, 'modules': modules.split(',')}
+        if len(parts) == 4: step['role'] = parts[3]
+        try: rr.validate_step(step, '--instance-deploy %s' % value)
+        except rr.PacketError as exc: raise Refused(str(exc))
+        if any(held['instance'] == instance for held in out.get(device, [])):
+            raise Refused('--instance-deploy puts the instance %s on %s twice' % (instance, device))
+        out.setdefault(device, []).append(step)
+    return out
+
+
+def apps_plan(apps, devices, verify, instances=None):
+    """A packet that holds store apps, placements of Polari instances, or both, and nothing else: the core publishes
+    the apps, and a device has the installs and the deploys that name it.  A check without a device is asked of every
+    device that has a step."""
+    names = [app['name'] for app in apps['apps']] if apps else []
+    placed = sorted({step['instance'] for steps in (instances or {}).values() for step in steps})
+    doc = {'schemaVersion': 1, 'name': ('-'.join((['store-apps'] + names if names else []) + (['placement'] + placed if placed else [])))[:80],
+           'publish': store_apps.publish(apps) if apps else [],
            'devices': {name: [] for name in devices}, 'verify': checks((), verify)}
-    for device, steps in apps['steps'].items(): doc['devices'].setdefault(device, []).extend(steps)
+    for device, steps in (apps['steps'] if apps else {}).items(): doc['devices'].setdefault(device, []).extend(steps)
+    for device, steps in (instances or {}).items(): doc['devices'].setdefault(device, []).extend(steps)
     rr.validate_doc(doc)
     return doc
 
 
-def plan(io, previous, source, commit, builder, devices, verify, backup, chosen=None, modules=(), apps=None):
+def plan(io, previous, source, commit, builder, devices, verify, backup, chosen=None, modules=(), apps=None, instances=None):
     """Everything that can refuse, before anything is written.  Returns what the build does."""
     members = previous_members(io, previous)
     cli, number = next_version(field(io, members[CLI], 'Version'), CLI)
@@ -304,6 +344,7 @@ def plan(io, previous, source, commit, builder, devices, verify, backup, chosen=
     if apps:
         doc['publish'] += store_apps.publish(apps)
         for device, more in apps['steps'].items(): doc['devices'].setdefault(device, []).extend(more)
+    for device, more in (instances or {}).items(): doc['devices'].setdefault(device, []).extend(more)    # last: after the update and the apps
     rr.validate_doc(doc)
     return {'number': number, 'apps': apps, 'cli': cli, 'store': store, 'commit': sha.strip(), 'members': members, 'doc': doc, 'set': chosen,
             'uncommitted': len([line for line in changed.splitlines() if line.strip()]) if status == 0 else None}
@@ -395,7 +436,7 @@ def build(io, out, source, builder, p):
 def parse(argv):
     one = {'--previous': None, '--source': None, '--commit': None, '--combined-builder': None, '--dependencies': None,
            '--runtime-archives': None}
-    many = {'--device': [], '--verify': [], '--runtime-image': [], '--module-add': [], '--store-app': []}
+    many = {'--device': [], '--verify': [], '--runtime-image': [], '--module-add': [], '--store-app': [], '--instance-deploy': []}
     flags, rest, i = set(), [], 0
     while i < len(argv):
         word = argv[i]
@@ -408,16 +449,17 @@ def parse(argv):
         elif word.startswith('-'): raise ValueError('unknown option %s' % word)
         else: rest.append(word)
         i += 1
-    if len(rest) != 1 or not (one['--previous'] or one['--dependencies'] or many['--store-app']):
-        raise ValueError('one <out-dir> is needed, and --previous <dir> (a release), --dependencies <set dir> (a set alone) '
-                         'or --store-app <device>:<folder> (store apps alone)')
+    if len(rest) != 1 or not (one['--previous'] or one['--dependencies'] or many['--store-app'] or many['--instance-deploy']):
+        raise ValueError('one <out-dir> is needed, and --previous <dir> (a release), --dependencies <set dir> (a set alone), '
+                         '--store-app <device>:<folder> (store apps alone) or --instance-deploy <device>:<instance>:<modules> '
+                         '(placements alone)')
     if not one['--previous']:
         said = sorted(flags | {word for word in ('--source', '--commit', '--combined-builder', '--runtime-archives') if one[word]}
                       | {word for word in ('--runtime-image', '--module-add') if many[word]})
         if said: raise ValueError('%s is for a release, which needs --previous <dir>; a packet that holds only a dependency '
                                   'set or only store apps builds no package' % ', '.join(said))
-        if one['--dependencies'] and many['--store-app']:
-            raise ValueError('a dependency set and store apps in one packet are a release, which needs --previous <dir>')
+        if one['--dependencies'] and (many['--store-app'] or many['--instance-deploy']):
+            raise ValueError('a dependency set with store apps or placements in one packet is a release, which needs --previous <dir>')
     if '--agents' not in flags and not many['--runtime-image']:
         said = sorted(({'--all-images'} & flags) | ({'--runtime-archives'} if one['--runtime-archives'] else set()))
         if said: raise ValueError('%s is about the runtime images, which a build makes with --agents or takes with --runtime-image' % ', '.join(said))
@@ -437,8 +479,9 @@ def main(argv, io=None):
         writable(io, out, many['--device'])
         chosen = chosen_set(io, Path(os.path.abspath(one['--dependencies']))) if one['--dependencies'] else None
         apps = store_apps.parse(many['--store-app'], many['--device']) if many['--store-app'] else None
-        if apps and not one['--previous']:
-            doc = apps_plan(apps, many['--device'], many['--verify'])
+        instances = instance_steps(many['--instance-deploy'], many['--device'])
+        if (apps or instances) and not one['--previous']:
+            doc = apps_plan(apps, many['--device'], many['--verify'], instances)
             started = True
             return only_apps(io, out, apps, doc)
         if not one['--previous']:
@@ -446,7 +489,7 @@ def main(argv, io=None):
             started = True
             return only_a_set(io, out, chosen, doc, many['--device'])
         p = plan(io, Path(os.path.abspath(one['--previous'])), source, one['--commit'] or 'HEAD', builder,
-                 many['--device'], many['--verify'], '--backup' in flags, chosen, many['--module-add'], apps)
+                 many['--device'], many['--verify'], '--backup' in flags, chosen, many['--module-add'], apps, instances)
         if '--agents' in flags or many['--runtime-image']:
             folder = Path(os.path.abspath(one['--runtime-archives'])) if one['--runtime-archives'] else None
             release = agent_images.prepare(io, folder)
@@ -487,6 +530,14 @@ def module_words(io, doc):
         for step in steps:
             if step['verb'] == 'module-add':
                 io.say('After its update, %s adds the module %s to its Polari instance %s.' % (device, step['module'], step['instance']))
+    placed = [(device, step) for device, steps in sorted(doc['devices'].items()) for step in steps if step['verb'] == 'instance-deploy']
+    for device, step in placed:
+        io.say('%s deploys the Polari instance %s (%s) with %d module(s), started once; the run waits up to %d s for every one to be online.'
+               % (device, step['instance'], step.get('role', 'both'), len(step['modules']),
+                  rr.Deps.deploy_limit + rr.Deps.deploy_limit_per_module * len(step['modules'])))
+    if placed:
+        io.say('Each list is what its instance runs: a module\'s requirements are not switched on with it. The core that runs the '
+               'packet, and each device with such a step, needs a CLI that knows the step: `isle release check <packet>` on the core says so.')
 
 
 def image_words(io, p, pk):
@@ -555,16 +606,17 @@ def only_a_set(io, out, chosen, doc, named):
 
 
 def only_apps(io, out, apps, doc):
-    """The third form: store apps and nothing else.  Raises what main reports."""
-    io.say('Store apps, each as `isle store build` left it: %s' % ', '.join('%s %s' % (app['name'], app['version']) for app in apps['apps']))
+    """The third form: store apps, placements of Polari instances, or both, and nothing else.  Raises what main reports."""
+    if apps: io.say('Store apps, each as `isle store build` left it: %s' % ', '.join('%s %s' % (app['name'], app['version']) for app in apps['apps']))
     (out / 'packet').mkdir(parents=True)
-    store_apps.place(out / 'packet', apps)
+    if apps: store_apps.place(out / 'packet', apps)
     pk = pack(out / 'packet', doc, None, apps)
-    (out / 'build.json').write_text(json.dumps({'schemaVersion': 1, 'runId': pk.run_id, 'builtAt': io.now(),
-                                                 'storeApps': store_apps.records(apps)}, indent=1) + '\n')
+    (out / 'build.json').write_text(json.dumps(dict({'schemaVersion': 1, 'runId': pk.run_id, 'builtAt': io.now()},
+                                                    **({'storeApps': store_apps.records(apps)} if apps else {})), indent=1) + '\n')
     io.say('Packet: %s' % (out / 'packet'))
     for line in rr.summary_lines(pk.record, pk.run_id, pk.publications): io.say('  ' + line)
-    store_apps.words(io, apps, rr.Deps.copy_reserve)
+    if apps: store_apps.words(io, apps, rr.Deps.copy_reserve)
+    module_words(io, doc)
     io.say('No package of the isle is in it: the release the core announces stays the one it is, and a device does what the '
            'packet says for it and nothing else.')
     io.say('It is built only: nothing is published or installed. To run it, on the core:')

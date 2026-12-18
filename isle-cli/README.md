@@ -473,6 +473,14 @@ publishes and installs nothing. It asks no core anything unless `--agents` is gi
   Polari instance (`isle polari module add <module> --to <instance>`), recorded so that later updates keep it.
   The step is done when the backend of THAT instance (the `backend_url` of its record) says the module is online;
   it waits up to 10 minutes for that, since the instance starts again with all its modules.
+- `--instance-deploy <device>:<instance>:<module,module,...>[:<role>]` gives one device a step after its other steps:
+  deploy a Polari instance of that name with the WHOLE module list, started once (`isle polari instance deploy`), and
+  wait until every module of the list is online in the instance's own backend. The wait is sized to the list (600 s and
+  45 s a module), because an instance prepares itself longer the more modules are switched on; a deploy whose own 300 s
+  health wait ran out is waited for and then finished by the same operation. The list is what the instance runs: a
+  module's requirements are not switched on with it. Alone, without `--previous`, the option makes a packet of
+  placements and nothing else (a plan: which instance, with which modules, on which device), run like any packet with
+  one `sudo isle release run` on the core. A core or device on a release before 105 refuses the step by name.
 - `--store-app <device>:<folder>` puts a store app into the packet and gives the device the step that installs it,
   after its other steps. `<folder>` is what `isle store build <definition> <folder>` left; the packet carries it
   as `catalog/<app>/`, the core publishes it as a step of the run, and the device waits until the core serves
