@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "name": "baybe-engines",
+  "version": "2026.12.18-1",
+  "images": [
+    {
+      "ref": "baybe-engines/baybe-engines:PIN-AT-BUILD",
+      "buildFrom": "prf-baybe-engines:bookworm",
+      "archive": {"source": "images/baybe-engines.tar"},
+      "configDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "manifestDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ],
+  "compose": {"source": "docker-compose.yml"},
+  "deploy": {"service": "baybe-engines", "port": 9890, "engine": "baybe"},
+  "health": {"path": "/capability"}
+}
