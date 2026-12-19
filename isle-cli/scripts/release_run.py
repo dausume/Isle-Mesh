@@ -978,6 +978,15 @@ def say_warnings(deps, receipt, device):
     for s in warned(receipt):
         deps.say('WARNING: this release ran on %s WITHOUT a complete device-backup: %s' % (device, s.get('detail') or 'no reason recorded'))
 
+def leading_update(steps):
+    """How many steps at the start of a device's list are its backup and its update to the published release:
+    the part of the core's list that has to be done before a store app new in that release can be served."""
+    n = 0
+    for step in steps:
+        if step['verb'] == 'backup' or (step['verb'] == 'update-apply' and step['releaseId'] == PUBLISHED): n += 1
+        else: break
+    return n if any(s['verb'] == 'update-apply' for s in steps[:n]) else 0
+
 def run_device_steps(deps, receipt, steps, publications, release_id=None):
     """release_id: the id "published" means. On the core it is what the publication produced; on a member it
     is ONLY the signed payload's releaseId (the caller checks it before anything runs)."""
@@ -1682,6 +1691,12 @@ def run_core(deps, pk, device, submitted_by=None):
                     receipt.end(e, 'failed', 'store publish failed (exit %d)' % code); raise Refused('publish ' + p['app'], 'store publish failed (exit %d)' % code, state='failed')
                 receipt.end(e, 'done', 'published manifest ' + data['manifestSha256'][:12], data=data)
                 published.append(data)
+        steps = steps_for(pk.doc, device)
+        if published and release_id:
+            # A store app that is NEW in this release is unknown to the core's backend until the core itself runs the
+            # release (the catalog entry comes with the backend image). So the core's leading backup / update steps
+            # run before the wait below; without this the wait could never end (release 105, 2026-12-18).
+            run_device_steps(deps, receipt, steps[:leading_update(steps)], published, release_id)
         for data in published:
             e = receipt.begin('wait-served:' + data['app'], 'wait-served', 'wait until %s is served on apt.isle' % data['app'])
             if e is None: continue
@@ -1689,7 +1704,7 @@ def run_core(deps, pk, device, submitted_by=None):
             except Refused as r:
                 receipt.end(e, r.state, r.why); raise
             receipt.end(e, 'done', 'descriptor and every URL answer')
-        run_device_steps(deps, receipt, steps_for(pk.doc, device), published, release_id)
+        run_device_steps(deps, receipt, steps, published, release_id)    # steps done above are skipped
         e = receipt.begin('announce', 'announce', 'sign the approval and write the run record into the core release notice')
         run_json = deps.read_json(receipt.dir / 'run.json') or {}
         if e is None and run_json.get('approval'): e = None

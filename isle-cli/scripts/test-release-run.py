@@ -158,6 +158,7 @@ class Fake(rr.Deps):
         self.status_stage = None
         self.modules_ok_after, self.updates_body, self.http_log = 0, None, []
         self.apt_ok_after = 0                                  # apt.isle away until then (its device following too)
+        self.catalog_needs_update = False                      # the backend knows the app only after this device's update
         self.modules_stuck = ()
         self.inspect_image, self.publish_rc = IMG, 0
         self.deps_rc, self.deps_published, self.deps_after, self.deps_unlisted, self.deps_wrong, self.deps_others = 0, None, 0, set(), {}, []
@@ -286,6 +287,7 @@ class Fake(rr.Deps):
         if self.updates_down and url.endswith('/api/islemesh/updates'): return 0, b'no answer'
         if url == 'https://apt.isle/InRelease': return (200, b'') if age >= self.apt_ok_after else (0, b'connection refused')
         if url.endswith('/api/islemesh/catalog/' + APP):
+            if self.catalog_needs_update and not any(c[-3:-1] == ['update', 'apply'] for c in self.argv): return 404, b'{"ok": false}'
             sha = MSHA if age >= self.descriptor_after else OLDSHA
             return 200, json.dumps({'ok': True, 'entry': {'install_plan': {'release': {'sha256': sha, 'url': MURL}}}}).encode()
         if url == MURL: return 200, b'' if head else MANIFEST
@@ -1274,6 +1276,25 @@ def check_refusal(t, needle, **kw):
     d = full_packet(t, **kw) if not kw.pop('plain', False) else make_packet(t, **kw); f = Fake(t)
     code = rr.main(['check', str(d)], f)
     assert code == 1 and needle in ' '.join(f.said), (needle, f.said)
+
+@test
+def an_app_new_in_the_release_is_waited_for_after_the_core_updated():
+    """Release 105: the core's backend learns a new store app from the release itself, so the core updates first."""
+    def order(doc): doc['devices']['core1'] = [{'verb': 'backup'}, {'verb': 'update-apply', 'releaseId': 'published'},
+                                               {'verb': 'store-install', 'app': APP, 'version': VER, 'manifestSha256': MSHA}]
+    with tmp() as t:
+        d = full_packet(t, mutate=order); f = Fake(t); f.catalog_needs_update = True
+        assert rr.main(['run', str(d)], f) == 0, f.said
+        rid = f.notice['run']['runId']; receipt = json.loads((f.runs_dir / rid / 'receipt.json').read_text())
+        keys = [s['key'] for s in receipt['steps']]
+        assert keys.index('step:1:update-apply') < keys.index('wait-served:' + APP) < keys.index('step:2:store-install'), keys
+        assert len([k for k in keys if k.startswith('step:')]) == 3 and receipt['state'] == 'done', keys
+    with tmp() as t:        # the install listed first (an app the core already knows): nothing is moved
+        d = full_packet(t); f = Fake(t)
+        assert rr.main(['run', str(d)], f) == 0, f.said
+        rid = f.notice['run']['runId']; keys = [s['key'] for s in json.loads((f.runs_dir / rid / 'receipt.json').read_text())['steps']]
+        assert keys.index('wait-served:' + APP) < keys.index('step:0:store-install') < keys.index('step:1:update-apply'), keys
+    assert rr.leading_update([{'verb': 'backup'}, {'verb': 'store-install'}]) == 0      # a backup alone moves nothing
 
 @test
 def full_packet_checks_and_summary_says_the_id_is_assigned_at_publication():
