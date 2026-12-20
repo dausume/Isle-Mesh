@@ -1483,7 +1483,79 @@ def check_expect(deps, pk, expect, step, device):
         deps.say('REFUSED: %s on %s: expected run id %s but the packet is %s' % (step, device, expect, pk.run_id)); return False
     return True
 
-def cmd_check(deps, directory, expect=None):
+# An instance's memory, to compare with what a device reports free before the run starts.
+INSTANCE_MIB_BASE, INSTANCE_MIB_PER_MODULE, INSTANCE_MIB_PEAK = 200, 8, 2
+INSTANCE_MIB_BASED_ON = {
+    'document': 'Isle-Mesh isle-cli/scripts/release_run.py (INSTANCE_MIB_*)',
+    'where': 'live isle 2026-12-19 (docker stats) and scratch boots on pol-core 2026-12-18/19 (cgroup memory.peak)',
+    'source': 'measured: mech instance 27 modules 386 MiB steady; buildings 6 modules 214 MiB steady; '
+              'scratch boots 7 modules 338 MiB peak, 8 modules 304 MiB peak',
+    'assumptions': 'memory grows about linearly with the module count; the boot peak is at most twice the steady use',
+    'why_estimate': 'two placed instances and two scratch boots are all the measurements there are',
+    'replace_with': 'the memory each instance reports after its deploy, kept per module set in the run records',
+    'statement': 'an instance needs about 200 MiB + 8 MiB a module once up, and up to twice that while it boots',
+}
+
+def instance_mib(modules):
+    """Estimate (INSTANCE_MIB_BASED_ON): the memory an instance with these modules may take while it boots."""
+    return INSTANCE_MIB_PEAK * (INSTANCE_MIB_BASE + INSTANCE_MIB_PER_MODULE * len(modules))
+
+def fact(device, key):
+    try:
+        f = device['capability_evidence']['facts'][key]
+        return f.get('value') if f.get('status', 'observed') == 'observed' else None
+    except (KeyError, TypeError, AttributeError): return None
+
+def live_problems(deps, pk):
+    """The plan against the isle as it is now, changing nothing. -> (problems, notes). ADVISORY ONLY, like the member
+    reports it reads: it drives what isle release check --live prints and its exit code, never what a run does.
+    Every device named is known; every app installed is known to the core or brought by this packet; no name an
+    instance puts up is served by another device; each device has the memory its instances need and the disk the
+    packet needs (from what the devices last reported)."""
+    problems, notes = [], []
+    listing = list_devices(deps)
+    if listing is None: notes.append('the device list cannot be read, so devices, memory and disk were not checked')
+    by_name = {d['name']: d for d in listing or []}
+    brought = {p['app'] for p in pk.publications if p['kind'] == 'catalog'}
+    size = sum((pk.directory / rel).stat().st_size for rel in pk.files if not rel.endswith('/') and (pk.directory / rel).is_file())
+    status, body = deps.http(API + '/api/islemesh/catalog')
+    try: entries = json.loads(body)['entries'] if status == 200 else None
+    except (ValueError, KeyError, TypeError): entries = None
+    if entries is None: notes.append('the catalog cannot be read, so names were not checked against the instances on the isle')
+    served = {}
+    for e in entries or []:
+        for i in (e.get('instances') or []) if isinstance(e, dict) else []:
+            if isinstance(i, dict) and i.get('domain') and i.get('device') and not i.get('is_mock'):
+                served.setdefault(i['domain'], set()).add(i['device'])
+                for door in i.get('doors') or []:
+                    if isinstance(door, dict) and door.get('domain'): served.setdefault(door['domain'], set()).add(i['device'])
+    for device, steps in sorted(pk.doc['devices'].items()):
+        if device == '*': continue
+        d = by_name.get(device)
+        if listing is not None and d is None: problems.append('%s is not a device of this isle' % device); continue
+        if d is not None and d.get('is_mock'): problems.append('%s is a mock device' % device); continue
+        need_mib = 0
+        for s in steps:
+            if s.get('verb') == 'store-install' and s['app'] not in brought:
+                status, _ = deps.http('%s/api/islemesh/catalog/%s' % (API, s['app']))
+                if status == 404: problems.append('%s installs %s, which the core does not know and this packet does not bring' % (device, s['app']))
+            if s.get('verb') == 'instance-deploy':
+                need_mib += instance_mib(s['modules'])
+                for host in sorted(deployed_hosts([s])):
+                    others = served.get(host, set()) - {device}
+                    if others: problems.append('%s would put up %s, which %s serves now' % (device, host, ', '.join(sorted(others))))
+        if d is None: continue
+        free = fact(d, 'resources.memory_available_mib')
+        if need_mib and isinstance(free, int) and free < need_mib:
+            problems.append('%s reports %d MiB of memory free; its instances may need %d MiB while they start (estimate)' % (device, free, need_mib))
+        disk = fact(d, 'resources.root_disk_free_mib')
+        updates = any(s.get('verb') == 'update-apply' for s in steps)
+        if updates and isinstance(disk, int) and disk * 1024 * 1024 < 2 * size:
+            problems.append('%s reports %d MiB of disk free; this release needs about %d MiB there' % (device, disk, 2 * size // (1024 * 1024)))
+    for where in pk.deferred: notes.append('%s is left to the CLI the run installs on that device' % where)
+    return problems, notes
+
+def cmd_check(deps, directory, expect=None, live=False):
     try: pk = load_packet(directory)
     except PacketError as exc:
         deps.say('REFUSED: check on %s: %s' % (deps.device(), exc)); return 1
@@ -1493,7 +1565,13 @@ def cmd_check(deps, directory, expect=None):
         deps.say('This CLI does not know %s; the run updates those devices first and hands the rest to the CLI it installs, '
                  'in the same command.' % ', '.join(pk.deferred))
     deps.say('Packet is valid: %d file(s) match SHA256SUMS. Nothing was changed.' % pk.checked)
-    return 0
+    if not live: return 0
+    problems, notes = live_problems(deps, pk)
+    for n in notes: deps.say('live check: note: ' + n)
+    for n in problems: deps.say('live check: PROBLEM: ' + n)
+    deps.say('live check: %s. Nothing was changed.' % ('%d problem(s); the run would stop on them' % len(problems) if problems
+                                                        else 'the isle as it is now can take this plan'))
+    return 1 if problems else 0
 
 ROLE_WORDS = {'core': 'the core', 'remote': 'a member'}
 
@@ -2080,6 +2158,7 @@ HELP = """isle release - one reviewed release across the isle (slice 2)
   isle release build <out-dir> --store-app <device>:<folder>...   no sudo: a packet that holds store apps and nothing else
   isle release build <out-dir> --dependencies <set dir>  no sudo: a packet that holds one dependency set and nothing else
   isle release check <packet-dir> [--expect <run-id>]    read-only: validate the packet, say what would happen
+  isle release check <packet-dir> --live                 also read the isle as it is now: devices, apps, names, memory, disk
   sudo isle release run <packet-dir> [--yes] [--expect <run-id>] [--wait <minutes> | --no-wait]
         core: copy the packet to a root-owned directory, publish (fixed order: a dependency set, runtime images, packages, catalog apps),
         wait until served, run own steps, sign the approval, announce, then wait (default 30 min) for the approved
@@ -2142,14 +2221,14 @@ def main(argv, deps=None):
         if cmd == 'build':
             import release_build
             return release_build.main(rest)
-        spec = {'check': ((), ('--expect',)), 'run': (('--yes', '--no-wait'), ('--expect', '--wait')),
+        spec = {'check': (('--live',), ('--expect',)), 'run': (('--yes', '--no-wait'), ('--expect', '--wait')),
                 'follow': (('--yes', '--auto'), ()), 'status': ((), ()), 'approval-key': ((), ()), 'setting': ((), ()),
                 'intake': (('--auto',), ()), 'offer': ((), ())}
         if cmd in spec:
             pos, o = parse_args(rest, *spec[cmd])
             expect = o.get('--expect')
             if expect is not None and not HEX64.fullmatch(expect): deps.say('REFUSED: %s: --expect needs a 64-hex run id' % cmd); return 2
-            if cmd == 'check' and len(pos) == 1: return cmd_check(deps, pos[0], expect)
+            if cmd == 'check' and len(pos) == 1: return cmd_check(deps, pos[0], expect, '--live' in o)
             if cmd == 'run' and len(pos) == 1:
                 if '--wait' in o and '--no-wait' in o: raise ValueError('use --wait or --no-wait, not both')
                 wait = 0 if '--no-wait' in o else None

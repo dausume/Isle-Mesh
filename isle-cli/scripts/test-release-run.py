@@ -2316,6 +2316,34 @@ def a_member_hands_its_unknown_steps_to_the_cli_its_update_installed():
         receipt = json.loads((f.runs_dir / pk.run_id / 'receipt.json').read_text())
         assert receipt['state'] == 'done' and [s['verb'] for s in receipt['steps']] == ['update-apply', 'instance-deploy'], receipt
 
+@test
+def the_live_check_reads_the_isle_and_changes_nothing():
+    def plan(doc):
+        doc['devices'] = {'core1': [{'verb': 'store-install', 'app': 'unknown-app', 'version': '1', 'manifestSha256': MSHA},
+                                    {'verb': 'instance-deploy', 'instance': 'mech', 'modules': ['m%d' % i for i in range(27)]}],
+                          'member1': [{'verb': 'instance-deploy', 'instance': 'buildings', 'modules': ['islemesh']}],
+                          'ghost': []}
+    with tmp() as t:
+        d = make_packet(t, mutate=plan, verify=[]); f = Fake(t)
+        f.device_list[0]['capability_evidence'] = {'facts': {'resources.memory_available_mib': {'status': 'observed', 'value': 500}}}
+        real = f.http
+        def http(url, head=False):
+            if url.endswith('/api/islemesh/catalog'):
+                return 200, json.dumps({'ok': True, 'entries': [{'name': 'polari', 'instances': [
+                    {'device': 'member2', 'domain': 'api.buildings.isle', 'doors': [{'name': 'frontend', 'domain': 'buildings.isle'}]}]}]}).encode()
+            return real(url, head)
+        f.http = http
+        assert rr.main(['check', str(d)], f) == 0 and not any(l.startswith('live check') for l in f.said)    # without --live: the packet only
+        f.said.clear()
+        assert rr.main(['check', str(d), '--live'], f) == 1, f.said
+        text = '\n'.join(l for l in f.said if 'PROBLEM' in l)
+        assert 'ghost is not a device of this isle' in text, text
+        assert 'core1 installs unknown-app, which the core does not know and this packet does not bring' in text, text
+        assert 'member1 would put up api.buildings.isle, which member2 serves now' in text and 'buildings.isle, which member2' in text, text
+        assert 'core1 reports 500 MiB of memory free; its instances may need %d MiB' % rr.instance_mib(range(27)) in text, text
+        assert not f.events and not f.argv, (f.events, f.argv)                               # nothing ran
+    assert set(rr.INSTANCE_MIB_BASED_ON) == {'document', 'where', 'source', 'assumptions', 'why_estimate', 'replace_with', 'statement'}
+
 failed = [n for n, e in RESULTS if e]
 print('\n%d passed, %d failed' % (len(RESULTS) - len(failed), len(failed)))
 sys.exit(1 if failed else 0)
