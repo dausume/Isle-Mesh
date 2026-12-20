@@ -19,6 +19,7 @@ from urllib.parse import quote, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from operations import NAME, atomic   # the app-name pattern and the journal's atomic writer
 from supported_os import MARKER as SET_MARKER, load as supported_systems, system_of
+import wait_limits                    # one place for the deploy and release waits
 
 SCRIPTS = Path(__file__).resolve().parent
 API = 'https://api.polari.isle'
@@ -82,12 +83,13 @@ class Deps:
     """Real side effects. Tests substitute a fake with the same methods."""
     wait_limit = 2400        # the apt.isle replica pulls on a 10-minute timer, then has to transfer; a rerun resumes the wait
     poll_interval = 15
+    definite_grace = 120     # a definite no is asked again for this long (a backend that just restarted) before the wait stops
     modules_limit = 300
     instance_limit = 600     # a member's Polari instance starts again with its modules: about 250 s on the smallest member
     # instance-deploy: a new instance prepares itself before it listens, longer with every module switched on. Measured
     # 2026-12-18 on 4 CPUs: 6 modules 60 s, 27 modules 350 s, 40 modules 875 s. 600 + 45 a module leaves about twice that.
-    deploy_limit = 600
-    deploy_limit_per_module = 45
+    deploy_limit = wait_limits.READINESS_BASE              # the same numbers as the deploy's own health wait
+    deploy_limit_per_module = wait_limits.READINESS_PER_MODULE
     runs_dir = Path('/var/lib/isle-mesh/release-runs')
     ca_dir = Path('/etc/isle-mesh/ca')
     approval_dir = Path('/etc/isle-mesh/ca/release-approval')
@@ -553,10 +555,33 @@ def run_id_of(record): return sha256_bytes(canonical(record).encode())
 def steps_for(doc, device):
     return list(doc['devices'].get('*', [])) + ([] if device == '*' else list(doc['devices'].get(device, [])))
 
+def deployed_hosts(steps):
+    """The .isle names the steps put up: a Polari instance's frontend and API, a store app's name."""
+    hosts = set()
+    for s in steps:
+        if s.get('verb') == 'instance-deploy': hosts |= {s['instance'] + '.isle', 'api.%s.isle' % s['instance']}
+        elif s.get('verb') == 'store-install': hosts.add(s['app'] + '.isle')
+    return hosts
+
+def check_owner(doc, check):
+    """The device a check without its own device belongs to: the one whose steps put up the name it asks, or None."""
+    host = (urlsplit(check['url']).hostname or '').lower()
+    owners = [d for d, steps in doc['devices'].items() if d != '*' and host in deployed_hosts(steps)]
+    return owners[0] if len(owners) == 1 else None
+
 def verify_for(doc, device):
-    """A check naming a device runs there, after that device's steps. An unscoped check runs on every device that has steps."""
+    """A check naming a device runs there, after that device's steps. A check without one runs on the device whose steps
+    put up the name it asks (release 105: the core checked buildings.isle before econ-core had started deploying it);
+    any other unscoped check runs on every device that has steps."""
     has_steps = bool(steps_for(doc, device))
-    return [c for c in doc.get('verify', []) if c.get('device') == device or ('device' not in c and has_steps)]
+    out = []
+    for c in doc.get('verify', []):
+        if 'device' in c: mine = c['device'] == device
+        else:
+            owner = check_owner(doc, c)
+            mine = owner == device if owner else has_steps
+        if mine: out.append(c)
+    return out
 
 def describe_step(step):
     verb = step['verb']
@@ -605,7 +630,8 @@ def summary_lines(record, run_id, publications=None):
         lines += ['  %d. %s' % (i, describe_step(s)) for i, s in enumerate(steps, 1)] or ['  (nothing)']
     for check in doc.get('verify', []):
         extra = ' containing ' + json.dumps(check['expectJsonContains']) if 'expectJsonContains' in check else ''
-        lines.append('Verify (on %s, after its steps): %s answers %s%s' % (check.get('device', 'each device with steps'), check['url'], check.get('expectStatus', 200), extra))
+        where = check.get('device') or check_owner(doc, check) or 'each device with steps'
+        lines.append('Verify (on %s, after its steps): %s answers %s%s' % (where, check['url'], check.get('expectStatus', 200), extra))
     return lines
 
 
@@ -658,23 +684,50 @@ class Receipt:
 
 # ---------------------------------------------------------------- waiting and probes
 
+class Definite(str):
+    """A "still missing" that waiting cannot fix: the answer was a definite no (an app the core's backend has no
+    catalog entry for), not a slow yes. A wait whose every missing item is Definite for definite_grace seconds stops
+    with the reason, instead of running out its budget (release 105 waited 40 min on such a no)."""
+
 def poll(deps, label, check, limit):
     """Call check() -> list of what is still missing, until empty or the limit; one progress line per poll.
     A wait that said "still missing" ends with a line that says it is resolved, so the last word is not a refusal."""
-    start, said = deps.time(), 0
+    start, said, definite_since, resumed = deps.time(), 0, None, False
     while True:
         missing = check()
         if not missing:
             if said: deps.say('%s: resolved after %ds. Everything it waited for is there now.' % (label, int(deps.time() - start)))
             return
         waited, said = int(deps.time() - start), said + 1
+        if all(isinstance(m, Definite) for m in missing):
+            definite_since = deps.time() if definite_since is None else definite_since
+            if deps.time() - definite_since >= deps.definite_grace:
+                raise Refused(label, 'stopped after %ds: waiting cannot help: %s' % (waited, '; '.join(missing)))
+        else: definite_since = None
+        if waited >= limit and not resumed:
+            # A budget that runs out on a slow yes is resumed once, by itself, for half of it again, before the run stops
+            # (a definite no never gets here: it stops above).
+            resumed, limit = True, limit + max(deps.poll_interval, limit // 2)
+            deps.say('%s: the wait of %ds ran out; still missing: %s. Resuming once, for up to %ds more.'
+                     % (label, waited, '; '.join(missing), limit - waited))
         if waited >= limit:
-            raise Refused(label, 'gave up after %ds; never appeared: %s' % (waited, '; '.join(missing)))
+            raise Refused(label, 'gave up after %ds (resumed once); never appeared: %s' % (waited, '; '.join(missing)))
         deps.say('%s (%ds of %ds): still missing: %s' % (label, waited, limit, '; '.join(missing)))
         deps.sleep(deps.poll_interval)
 
+def served_limit(deps, key):
+    """The limit of a wait-served: wait_limit, or three times the longest the same kind of wait took in the runs this
+    core recorded (wait_limits.measured_limit). A store app's wait is measured over every store app's."""
+    kinds = ('wait-served:release', 'wait-served:dependencies')
+    if key in kinds: match = lambda e: e.get('key') == key
+    else: match = lambda e: str(e.get('key', '')).startswith('wait-served:') and e.get('key') not in kinds
+    return wait_limits.measured_limit(deps.runs_dir, match, deps.wait_limit)
+
 def descriptor_release(deps, app):
     status, body = deps.http('%s/api/islemesh/catalog/%s' % (API, app))
+    if status == 404:
+        return None, Definite('the core\'s backend has no catalog entry for %s: a store app new in a release becomes known '
+                              'when the core runs the release, so put the core\'s update-apply before its store-install' % app)
     if status != 200: return None, 'catalog answered %s' % status
     try: release = json.loads(body)['entry']['install_plan']['release']
     except (ValueError, KeyError, TypeError): return None, 'catalog entry has no release'
@@ -783,7 +836,7 @@ def step_name(step):
 
 def exec_store_install(deps, step, e):
     name = step_name(step)
-    poll(deps, 'gate ' + step['app'], lambda: served_missing(deps, step['app'], step['manifestSha256']), deps.wait_limit)
+    poll(deps, 'gate ' + step['app'], lambda: served_missing(deps, step['app'], step['manifestSha256']), served_limit(deps, 'wait-served:' + step['app']))
     code, op = journaled(deps, ['store', 'install', step['app'], '--yes'])
     if code: raise Refused(name, 'store install failed (exit %d)' % code, op, 'failed')
     installed_release_ok(deps, step, op)
@@ -1316,11 +1369,43 @@ def approved_members(approval, core):
     try: return sorted(n for n in json.loads(approval['payload'])['devices'] if n != core)
     except (KeyError, TypeError, ValueError): return []
 
+MEMBER_WAIT_VERB = 'member-wait'     # the core's record of how long a member took, read back by member_wait_minutes
+
+def member_wait_minutes(deps, doc, names):
+    """How long the core waits for its members: the floor (wait_minutes) plus the health waits of the instances a member
+    deploys, or three times the longest a member took in the runs recorded on this core, whichever is more."""
+    deploys = [sum(wait_limits.readiness_limit(s['modules']) for s in steps_for(doc, n) if s.get('verb') == 'instance-deploy')
+               for n in names] or [0]
+    floor = deps.wait_minutes * 60 + max(deploys)
+    return wait_limits.measured_limit(deps.runs_dir, lambda e: e.get('verb') == MEMBER_WAIT_VERB, floor) / 60.0
+
+def nudge_dns(deps):
+    """Ask the core's DNS pass to run now (it runs every 2 min on its own) so a member's new names are published while
+    the member waits for them. Best effort: the member's own wait still decides."""
+    try: deps.run(['bash', str(deps.scripts / 'dns-reconcile.sh')], timeout=60)
+    except Exception: pass
+
+def record_members(deps, run_id, states, started, finished):
+    """One entry per member that finished, under "members" of the core's receipt (beside its own steps, never among
+    them, and without reopening the receipt): its time is what the next run's member wait is measured from."""
+    path = Path(deps.runs_dir) / run_id / 'receipt.json'
+    data = deps.read_json(path)
+    if not isinstance(data, dict): return
+    members = {m.get('key'): m for m in data.get('members', []) if isinstance(m, dict)}
+    for n, (state, step) in sorted(states.items()):
+        if state not in ('done', 'failed'): continue
+        members['member:' + n] = {'key': 'member:' + n, 'verb': MEMBER_WAIT_VERB, 'device': n, 'state': state, 'detail': step,
+                                  'startedAt': stamp_iso(started), 'finishedAt': stamp_iso(finished.get(n, deps.time()))}
+    data['members'] = [members[k] for k in sorted(members)]
+    atomic(path, data, 0o644)
+
+def stamp_iso(t): return datetime.fromtimestamp(t, timezone.utc).isoformat()
+
 def wait_for_members(deps, run_id, names, minutes):
     """Poll until every name is done/failed or the limit; one line per change; final table. Exit 0 / 1 / 3."""
     if not names: deps.say('No other devices to wait for.'); return 0
-    start, last, limit = deps.time(), {}, minutes * 60
-    deps.say('Waiting up to %g min for %s to report (they follow on their own timers).' % (minutes, ', '.join(names)))
+    start, last, limit, finished, polls = deps.time(), {}, minutes * 60, {}, 0
+    deps.say('Waiting up to %g min for %s to report (they follow on their own timers).' % (round(minutes, 1), ', '.join(names)))
     while True:
         states = member_states(deps, run_id, names)
         if states is None:
@@ -1328,8 +1413,13 @@ def wait_for_members(deps, run_id, names, minutes):
             states = {n: ('pending', '') for n in names}
         for n, v in sorted(states.items()):
             if last.get(n) != v: deps.say('%s: %s%s' % (n, v[0], ' - ' + v[1] if v[1] else '')); last[n] = v
+            if v[0] in ('done', 'failed'): finished.setdefault(n, deps.time())
         if all(v[0] in ('done', 'failed') for v in states.values()) or deps.time() - start >= limit: break
+        if polls % 4 == 0 and any(v[0] == 'running' for v in states.values()): nudge_dns(deps)
+        polls += 1
         deps.sleep(deps.poll_interval)
+    try: record_members(deps, run_id, states, start, finished)
+    except (OSError, ValueError, KeyError, TypeError): pass
     deps.say('Member results for run %s:' % run_id[:12]); member_table(deps, states)
     failed = sorted(n for n, v in states.items() if v[0] == 'failed')
     pending = sorted(n for n, v in states.items() if v[0] not in ('done', 'failed'))
@@ -1607,7 +1697,7 @@ def cmd_run(deps, directory, yes, expect=None, wait=None, submitted_by=None, hel
     if not check_expect(deps, pk, expect, 'run', device): return 1
     for line in summary_lines(pk.record, pk.run_id, pk.publications): deps.say(line)
     for line in star_lines(deps, pk.doc): deps.say(line)
-    if not yes and not deps.confirm('Run this release now?'): deps.say('Not confirmed; nothing was changed.'); return 1
+    if not yes and not asked(deps, directory, pk, 'Run this release now?'): deps.say('Not confirmed; nothing was changed.'); return 1
     # One run at a time on the core: a run typed here and the intake runner (a member's packet) never overlap.
     lock = None if held else deps.try_lock(Path(deps.runs_dir) / 'run.lock')
     if lock is None and not held:
@@ -1617,7 +1707,32 @@ def cmd_run(deps, directory, yes, expect=None, wait=None, submitted_by=None, hel
         if lock: lock.close()
     if not isinstance(names, list): return names
     if wait == 0: return 0
-    return wait_for_members(deps, pk.run_id, names, deps.wait_minutes if wait is None else wait)
+    return wait_for_members(deps, pk.run_id, names, member_wait_minutes(deps, pk.doc, names) if wait is None else wait)
+
+QUESTION = 'question.json'      # under runs_dir while a run waits for its one yes/no; isle release status shows it
+
+def asked(deps, directory, pk, prompt):
+    """The run's one question, asked once for the whole plan. While it waits, isle release status says so (release 105
+    sat 1.5 h at the question with nothing showing it)."""
+    path = Path(deps.runs_dir) / QUESTION
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic(path, {'pid': os.getpid(), 'since': deps.now(), 'name': pk.doc['name'], 'packet': str(directory)}, 0o644)
+    except OSError: path = None
+    try: return deps.confirm(prompt)
+    finally:
+        if path:
+            try: path.unlink()
+            except OSError: pass
+
+def waiting_question(deps):
+    """The question a run is waiting on, if its process still lives, else None."""
+    q = deps.read_json(Path(deps.runs_dir) / QUESTION)
+    if not isinstance(q, dict): return None
+    try: os.kill(int(q['pid']), 0)
+    except (KeyError, TypeError, ValueError, ProcessLookupError): return None
+    except PermissionError: pass
+    return q
 
 def run_core(deps, pk, device, submitted_by=None):
     """The core's part of one run, under the run lock. -> the approved members (a list), or the exit code of a refusal."""
@@ -1642,7 +1757,7 @@ def run_core(deps, pk, device, submitted_by=None):
                                                    '--dependencies-from', str(src.directory / p['dir'])], 'publish-dependencies')
                 e = receipt.begin('wait-served:dependencies', 'wait-served', 'wait until the dependency set of %s is served on apt.isle' % p['system'])
                 if e is not None:
-                    try: poll(deps, 'wait-served dependencies', lambda p=p: dependencies_missing(deps, p), deps.wait_limit)
+                    try: poll(deps, 'wait-served dependencies', lambda p=p: dependencies_missing(deps, p), served_limit(deps, 'wait-served:dependencies'))
                     except Refused as r:
                         receipt.end(e, r.state, r.why); raise
                     receipt.end(e, 'done', 'deps/%s lists every package file of the set, and every one answers' % p['release'])
@@ -1674,7 +1789,7 @@ def run_core(deps, pk, device, submitted_by=None):
                     deps.say('Release id assigned by publication: ' + release_id)
                 e = receipt.begin('wait-served:release', 'wait-served', 'wait until release %s is served on apt.isle' % release_id[:12])
                 if e is not None:
-                    try: poll(deps, 'wait-served release', lambda: release_missing(deps, release_id), deps.wait_limit)
+                    try: poll(deps, 'wait-served release', lambda: release_missing(deps, release_id), served_limit(deps, 'wait-served:release'))
                     except Refused as r:
                         receipt.end(e, r.state, r.why); raise
                     receipt.end(e, 'done', 'updates names the id; every package file and runtime asset answers')
@@ -1700,7 +1815,7 @@ def run_core(deps, pk, device, submitted_by=None):
         for data in published:
             e = receipt.begin('wait-served:' + data['app'], 'wait-served', 'wait until %s is served on apt.isle' % data['app'])
             if e is None: continue
-            try: poll(deps, 'wait-served ' + data['app'], lambda d=data: served_missing(deps, d['app'], d['manifestSha256'], d['url']), deps.wait_limit)
+            try: poll(deps, 'wait-served ' + data['app'], lambda d=data: served_missing(deps, d['app'], d['manifestSha256'], d['url']), served_limit(deps, 'wait-served:' + data['app']))
             except Refused as r:
                 receipt.end(e, r.state, r.why); raise
             receipt.end(e, 'done', 'descriptor and every URL answer')
@@ -1860,6 +1975,9 @@ def cmd_status(deps, run_id=None):
     root = Path(deps.runs_dir)
     ids = [run_id] if run_id else sorted(p.name for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
     if run_id and not HEX64.fullmatch(run_id): deps.say('REFUSED: status: invalid run id'); return 1
+    q = waiting_question(deps)
+    if q: deps.say('WAITING FOR AN ANSWER: the run "%s" (packet %s) asks "Run this release now? [y/N]" at the terminal where it '
+                   'was typed, since %s. Nothing has been changed yet; answer there.' % (q.get('name'), q.get('packet'), q.get('since')))
     if not ids: deps.say('No release runs recorded on this device.')
     for rid in ids:
         r = deps.read_json(root / rid / 'receipt.json')
@@ -1872,6 +1990,7 @@ def cmd_status(deps, run_id=None):
         for s in r['steps']:
             deps.say('  %-8s %s%s%s' % (s['state'], s['summary'], ' [op %s]' % s['operationId'] if s.get('operationId') else '', ' - ' + s['detail'] if s.get('detail') else ''))
         for v in r.get('verify', []): deps.say('  verify %-7s %s %s' % (v['state'], v['url'], v.get('detail', '')))
+        for m in r.get('members', []): deps.say('  member %-7s %s %s' % (m.get('state'), m.get('device'), m.get('detail', '')))
     if deps.mode() == 'core':
         try: announced = deps.read_notice().get('run')
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc: announced = None; deps.say('Core notice unreadable: %s' % exc)

@@ -157,11 +157,14 @@ verify_instance(){
     local NAME="${1:?usage: isle polari instance verify <name>}" ROLE=both BACKEND_URL="" backend frontend i
     echo "$NAME" | grep -qE '^[a-z0-9][a-z0-9-]{0,40}$' || die "bad instance name"
     BACKEND_URL="https://api.$NAME.isle"
+    local MODULES=""
     if [[ -f "$BASE/$NAME/deployment.json" ]]; then
         ROLE=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["role"])' "$BASE/$NAME/deployment.json")
         BACKEND_URL=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["backend_url"])' "$BASE/$NAME/deployment.json")
+        MODULES=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("modules",""))' "$BASE/$NAME/deployment.json")
     fi
-    python3 "$SCRIPT_DIR/provider_readiness.py" "$BACKEND_URL/api/health" || return 1
+    # the wait grows with the modules the instance prepares (wait_limits.py), as the release step's own wait does
+    python3 "$SCRIPT_DIR/provider_readiness.py" "$BACKEND_URL/api/health" --modules "${MODULES:-0}" || return 1
     if [[ "$ROLE" != backend ]]; then
         python3 "$SCRIPT_DIR/provider_readiness.py" "https://$NAME.isle/" --http-only || return 1
     fi

@@ -3,6 +3,7 @@
 import ipaddress,json,re,subprocess,sys,time
 from pathlib import Path
 from member_preflight import identity
+from wait_limits import DNS_WAIT
 def resolver():
     from host_network import member_plan
     mode=Path('/etc/isle-mesh/agent/agent.mode').read_text().strip()
@@ -12,7 +13,8 @@ def resolver():
         net=json.loads(subprocess.check_output(['docker','network','inspect',name],text=True))[0]
         if net['Driver']=='macvlan':return str(ipaddress.IPv4Address(endpoint['Gateway']))
     raise ValueError('No Isle DNS gateway in existing membership')
-def publish(domain,address,timeout=90):
+def publish(domain,address,timeout=DNS_WAIT):
+    # DNS_WAIT covers two of the core's DNS passes (every 120 s); 90 s was shorter than one (release 105)
     if not re.fullmatch(r'(?:[a-zA-Z0-9-]+\.)+isle',domain):raise ValueError('Invalid Isle domain')
     address=str(ipaddress.IPv4Address(address));server=resolver()
     registry=json.loads(Path('/etc/isle-mesh/agent/registry.json').read_text())
