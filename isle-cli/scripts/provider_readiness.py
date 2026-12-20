@@ -2,7 +2,10 @@
 """Bounded declared health readiness used by deploy, verify and reconcile."""
 import json, subprocess, time, sys
 from urllib.parse import urlsplit
-def wait(url,timeout=300,http_only=False):
+from wait_limits import readiness_limit
+def wait(url,timeout=None,http_only=False,modules=0):
+    # one limit for deploy, verify and the release run: wait_limits.readiness_limit (600 s + 45 s a module)
+    if timeout is None:timeout=readiness_limit(modules)
     u=urlsplit(url)
     if u.scheme!='https' or not u.hostname or u.username or u.password or u.fragment:
         raise ValueError('Readiness requires an HTTPS URL without credentials/fragments')
@@ -18,5 +21,6 @@ def wait(url,timeout=300,http_only=False):
         if time.monotonic()>=deadline:raise RuntimeError('Declared health did not become ready within '+str(timeout)+' seconds: '+url+'; configuration retained, retry the same operation')
         time.sleep(2)
 if __name__=='__main__':
-    try:wait(sys.argv[1],http_only='--http-only' in sys.argv[2:])
+    args=sys.argv[2:];modules=args[args.index('--modules')+1] if '--modules' in args[:-1] else 0
+    try:wait(sys.argv[1],http_only='--http-only' in args,modules=modules)
     except (OSError,ValueError,RuntimeError) as e:print(str(e),file=sys.stderr);sys.exit(1)

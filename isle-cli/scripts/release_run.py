@@ -19,6 +19,7 @@ from urllib.parse import quote, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from operations import NAME, atomic   # the app-name pattern and the journal's atomic writer
 from supported_os import MARKER as SET_MARKER, load as supported_systems, system_of
+import wait_limits                    # one place for the deploy and release waits
 
 SCRIPTS = Path(__file__).resolve().parent
 API = 'https://api.polari.isle'
@@ -70,6 +71,11 @@ class PacketError(ValueError):
     """The packet is not acceptable; nothing was changed."""
 
 
+class HandOver(Exception):
+    """This device has updated to the release the run publishes; the rest of its steps (some unknown to this CLI) are
+    run by the CLI that update installed, in the same command (Deps.hand_over)."""
+
+
 class Refused(Exception):
     def __init__(self, step, why, operation=None, state='refused'):
         super().__init__(why)
@@ -82,12 +88,13 @@ class Deps:
     """Real side effects. Tests substitute a fake with the same methods."""
     wait_limit = 2400        # the apt.isle replica pulls on a 10-minute timer, then has to transfer; a rerun resumes the wait
     poll_interval = 15
+    definite_grace = 120     # a definite no is asked again for this long (a backend that just restarted) before the wait stops
     modules_limit = 300
     instance_limit = 600     # a member's Polari instance starts again with its modules: about 250 s on the smallest member
     # instance-deploy: a new instance prepares itself before it listens, longer with every module switched on. Measured
     # 2026-12-18 on 4 CPUs: 6 modules 60 s, 27 modules 350 s, 40 modules 875 s. 600 + 45 a module leaves about twice that.
-    deploy_limit = 600
-    deploy_limit_per_module = 45
+    deploy_limit = wait_limits.READINESS_BASE              # the same numbers as the deploy's own health wait
+    deploy_limit_per_module = wait_limits.READINESS_PER_MODULE
     runs_dir = Path('/var/lib/isle-mesh/release-runs')
     ca_dir = Path('/etc/isle-mesh/ca')
     approval_dir = Path('/etc/isle-mesh/ca/release-approval')
@@ -102,6 +109,12 @@ class Deps:
     def sleep(self, seconds): time.sleep(seconds)
     def now(self): return datetime.now(timezone.utc).isoformat()
     def is_root(self): return os.geteuid() == 0
+
+    def hand_over(self, argv):
+        """Replace this process with the release_run.py the update just installed, same arguments; it resumes the run
+        from the receipts (steps already done are skipped). Locks held here close with this process image."""
+        env = dict(os.environ, **{HANDED_OVER_ENV: '1'})
+        os.execve(sys.executable, [sys.executable, str(SCRIPTS / 'release_run.py')] + list(argv), env)
 
     def preload(self):
         """Import every sibling module this file needs BEFORE the first step: `update apply` replaces the package
@@ -272,7 +285,16 @@ MODULE = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]{0,127}\Z')
 ROLES = ('both', 'backend', 'frontend')
 MODULES_MOST = 200
 
-def validate_step(step, where):
+#: A step this CLI does not know may be left to the CLI the same run installs (handing over, see hand_over_steps): it
+#: must have this shape, and the device must update to the published release before it.
+VERB_SHAPE = re.compile(r'[a-z][a-z0-9-]{0,40}\Z')
+#: set in the process a run hands over to: that CLI must know every step itself, so nothing is handed over twice
+HANDED_OVER_ENV = 'ISLE_RELEASE_HANDED_OVER'
+
+def validate_step(step, where, unknown=None):
+    if unknown is not None and isinstance(step, dict) and isinstance(step.get('verb'), str) and step['verb'] not in STEP_KEYS \
+            and VERB_SHAPE.fullmatch(step['verb']):
+        unknown.append(where); return
     if not isinstance(step, dict) or step.get('verb') not in STEP_KEYS:
         raise PacketError('%s: unknown step verb %r' % (where, step.get('verb') if isinstance(step, dict) else step))
     allowed, required = STEP_KEYS[step['verb']]
@@ -308,8 +330,13 @@ def validate_step(step, where):
         # a module name may carry an underscore (buildings_homes, uno_core_demo): the journal's own rule, not the rule of an app name
         _match(step['instance'], NAME, where + ' instance'); _match(step['module'], MODULE, where + ' module')
 
-def validate_doc(doc):
-    """Closed schema for release-run.json. Raises PacketError on the first problem."""
+def may_hand_over():
+    return os.environ.get(HANDED_OVER_ENV) != '1'
+
+def validate_doc(doc, hand_over=False):
+    """Closed schema for release-run.json. Raises PacketError on the first problem. -> the steps (as "devices.<d>[<i>]")
+    this CLI does not know and leaves to the CLI the run installs; only with hand_over, and only where that is safe."""
+    unknown = [] if hand_over else None
     _closed(doc, {'schemaVersion', 'name', 'publish', 'devices', 'verify'}, {'schemaVersion', 'name', 'devices'}, 'release-run.json')
     if doc['schemaVersion'] != 1 or isinstance(doc['schemaVersion'], bool): raise PacketError('unsupported schemaVersion')
     _match(doc['name'], RUN_NAME, 'name')
@@ -340,7 +367,7 @@ def validate_doc(doc):
         if device != '*' and not NAME.fullmatch(device): raise PacketError('invalid device name %r' % device)
         if not isinstance(steps, list): raise PacketError('steps for %s must be a list' % device)
         for i, step in enumerate(steps):
-            validate_step(step, 'devices.%s[%d]' % (device, i))
+            validate_step(step, 'devices.%s[%d]' % (device, i), unknown)
             if step.get('releaseId') == PUBLISHED and not ({'runtime', 'debs'} & set(kinds)):
                 raise PacketError('devices.%s[%d]: "releaseId": "published" needs a runtime or debs publication in this packet' % (device, i))
     verify = doc.get('verify', [])
@@ -355,6 +382,18 @@ def validate_doc(doc):
         if type(status) is not int or not 100 <= status <= 599: raise PacketError(where + ': invalid expectStatus')
         if 'expectJsonContains' in check and not isinstance(check['expectJsonContains'], dict):
             raise PacketError(where + ': expectJsonContains must be an object')
+    for where in unknown or []:
+        device, i = where[len('devices.'):].rsplit('[', 1); i = int(i.rstrip(']'))
+        steps, verb = devices[device], devices[device][i]['verb']
+        if 'debs' not in kinds or not 0 < leading_update(steps) <= i:
+            raise PacketError('%s: unknown step verb %r. This CLI can leave it to the CLI the run installs only when the packet '
+                              'publishes packages (debs) and %s updates to the published release in its first steps, before it'
+                              % (where, verb, 'every device' if device == '*' else device))
+    return unknown or []
+
+def handed_over(doc, device, deferred):
+    """The steps of this device that its installed CLI leaves to the CLI the run installs."""
+    return [w for w in deferred if w.startswith('devices.%s[' % device) or w.startswith('devices.*[')]
 
 def read_sums(directory):
     path = directory / 'SHA256SUMS'
@@ -473,6 +512,7 @@ class Packet:
         self.checked = len(files) if checked is None else checked     # how many files were compared with SHA256SUMS
         self.record = {'packet': doc, 'files': files}
         self.run_id = sha256_bytes(canonical(self.record).encode())
+        self.deferred = []      # steps this CLI leaves to the CLI the run installs (validate_doc)
 
 def load_packet(path):
     directory = Path(path)
@@ -484,7 +524,7 @@ def load_packet(path):
     try: doc = json.loads((directory / 'release-run.json').read_text(), object_pairs_hook=_no_duplicates)
     except ValueError as exc:
         raise PacketError('release-run.json is not valid JSON: %s' % exc)
-    validate_doc(doc)
+    deferred = validate_doc(doc, hand_over=may_hand_over())
     publications, catalogs, folded = [], [], 0
     for i, item in enumerate(doc.get('publish', [])):
         where = 'publish[%d]' % i
@@ -532,13 +572,15 @@ def load_packet(path):
     # The set goes first: adding it rebuilds the core's release notice from what is published, and between the
     # runtime images and the packages that notice would name a release that is neither the old one nor the new.
     publications = sorted(publications, key=lambda p: ('dependencies', 'runtime', 'debs').index(p['kind'])) + catalogs
-    return Packet(directory, doc, dict(sorted(files.items())), publications, len(files) + folded)
+    pk = Packet(directory, doc, dict(sorted(files.items())), publications, len(files) + folded)
+    pk.deferred = deferred
+    return pk
 
 def record_problem(record):
     """Validate a record received from the core (same closed schema, no files on disk). Returns None or a reason."""
     try:
         _closed(record, {'packet', 'files'}, {'packet', 'files'}, 'record')
-        validate_doc(record['packet'])
+        validate_doc(record['packet'], hand_over=may_hand_over())
         if not isinstance(record['files'], dict) or any(not HEX64.fullmatch(str(v)) for v in record['files'].values()):
             raise PacketError('record files are invalid')
     except PacketError as exc:
@@ -553,13 +595,38 @@ def run_id_of(record): return sha256_bytes(canonical(record).encode())
 def steps_for(doc, device):
     return list(doc['devices'].get('*', [])) + ([] if device == '*' else list(doc['devices'].get(device, [])))
 
+def deployed_hosts(steps):
+    """The .isle names the steps put up: a Polari instance's frontend and API, a store app's name."""
+    hosts = set()
+    for s in steps:
+        if s.get('verb') == 'instance-deploy': hosts |= {s['instance'] + '.isle', 'api.%s.isle' % s['instance']}
+        elif s.get('verb') == 'store-install': hosts.add(s['app'] + '.isle')
+    return hosts
+
+def check_owner(doc, check):
+    """The device a check without its own device belongs to: the one whose steps put up the name it asks, or None."""
+    host = (urlsplit(check['url']).hostname or '').lower()
+    owners = [d for d, steps in doc['devices'].items() if d != '*' and host in deployed_hosts(steps)]
+    return owners[0] if len(owners) == 1 else None
+
 def verify_for(doc, device):
-    """A check naming a device runs there, after that device's steps. An unscoped check runs on every device that has steps."""
+    """A check naming a device runs there, after that device's steps. A check without one runs on the device whose steps
+    put up the name it asks (release 105: the core checked buildings.isle before econ-core had started deploying it);
+    any other unscoped check runs on every device that has steps."""
     has_steps = bool(steps_for(doc, device))
-    return [c for c in doc.get('verify', []) if c.get('device') == device or ('device' not in c and has_steps)]
+    out = []
+    for c in doc.get('verify', []):
+        if 'device' in c: mine = c['device'] == device
+        else:
+            owner = check_owner(doc, c)
+            mine = owner == device if owner else has_steps
+        if mine: out.append(c)
+    return out
 
 def describe_step(step):
     verb = step['verb']
+    if verb not in STEP_KEYS:
+        return '%s (a step this CLI does not know: the CLI this run installs on the device runs it)' % verb
     if verb == 'update-apply':
         if step['releaseId'] == PUBLISHED: return 'update this device to the release this run publishes (its id is assigned at publication)'
         return 'update this device to runtime release %s' % step['releaseId'][:12]
@@ -605,7 +672,8 @@ def summary_lines(record, run_id, publications=None):
         lines += ['  %d. %s' % (i, describe_step(s)) for i, s in enumerate(steps, 1)] or ['  (nothing)']
     for check in doc.get('verify', []):
         extra = ' containing ' + json.dumps(check['expectJsonContains']) if 'expectJsonContains' in check else ''
-        lines.append('Verify (on %s, after its steps): %s answers %s%s' % (check.get('device', 'each device with steps'), check['url'], check.get('expectStatus', 200), extra))
+        where = check.get('device') or check_owner(doc, check) or 'each device with steps'
+        lines.append('Verify (on %s, after its steps): %s answers %s%s' % (where, check['url'], check.get('expectStatus', 200), extra))
     return lines
 
 
@@ -658,23 +726,50 @@ class Receipt:
 
 # ---------------------------------------------------------------- waiting and probes
 
+class Definite(str):
+    """A "still missing" that waiting cannot fix: the answer was a definite no (an app the core's backend has no
+    catalog entry for), not a slow yes. A wait whose every missing item is Definite for definite_grace seconds stops
+    with the reason, instead of running out its budget (release 105 waited 40 min on such a no)."""
+
 def poll(deps, label, check, limit):
     """Call check() -> list of what is still missing, until empty or the limit; one progress line per poll.
     A wait that said "still missing" ends with a line that says it is resolved, so the last word is not a refusal."""
-    start, said = deps.time(), 0
+    start, said, definite_since, resumed = deps.time(), 0, None, False
     while True:
         missing = check()
         if not missing:
             if said: deps.say('%s: resolved after %ds. Everything it waited for is there now.' % (label, int(deps.time() - start)))
             return
         waited, said = int(deps.time() - start), said + 1
+        if all(isinstance(m, Definite) for m in missing):
+            definite_since = deps.time() if definite_since is None else definite_since
+            if deps.time() - definite_since >= deps.definite_grace:
+                raise Refused(label, 'stopped after %ds: waiting cannot help: %s' % (waited, '; '.join(missing)))
+        else: definite_since = None
+        if waited >= limit and not resumed:
+            # A budget that runs out on a slow yes is resumed once, by itself, for half of it again, before the run stops
+            # (a definite no never gets here: it stops above).
+            resumed, limit = True, limit + max(deps.poll_interval, limit // 2)
+            deps.say('%s: the wait of %ds ran out; still missing: %s. Resuming once, for up to %ds more.'
+                     % (label, waited, '; '.join(missing), limit - waited))
         if waited >= limit:
-            raise Refused(label, 'gave up after %ds; never appeared: %s' % (waited, '; '.join(missing)))
+            raise Refused(label, 'gave up after %ds (resumed once); never appeared: %s' % (waited, '; '.join(missing)))
         deps.say('%s (%ds of %ds): still missing: %s' % (label, waited, limit, '; '.join(missing)))
         deps.sleep(deps.poll_interval)
 
+def served_limit(deps, key):
+    """The limit of a wait-served: wait_limit, or three times the longest the same kind of wait took in the runs this
+    core recorded (wait_limits.measured_limit). A store app's wait is measured over every store app's."""
+    kinds = ('wait-served:release', 'wait-served:dependencies')
+    if key in kinds: match = lambda e: e.get('key') == key
+    else: match = lambda e: str(e.get('key', '')).startswith('wait-served:') and e.get('key') not in kinds
+    return wait_limits.measured_limit(deps.runs_dir, match, deps.wait_limit)
+
 def descriptor_release(deps, app):
     status, body = deps.http('%s/api/islemesh/catalog/%s' % (API, app))
+    if status == 404:
+        return None, Definite('the core\'s backend has no catalog entry for %s: a store app new in a release becomes known '
+                              'when the core runs the release, so put the core\'s update-apply before its store-install' % app)
     if status != 200: return None, 'catalog answered %s' % status
     try: release = json.loads(body)['entry']['install_plan']['release']
     except (ValueError, KeyError, TypeError): return None, 'catalog entry has no release'
@@ -783,7 +878,7 @@ def step_name(step):
 
 def exec_store_install(deps, step, e):
     name = step_name(step)
-    poll(deps, 'gate ' + step['app'], lambda: served_missing(deps, step['app'], step['manifestSha256']), deps.wait_limit)
+    poll(deps, 'gate ' + step['app'], lambda: served_missing(deps, step['app'], step['manifestSha256']), served_limit(deps, 'wait-served:' + step['app']))
     code, op = journaled(deps, ['store', 'install', step['app'], '--yes'])
     if code: raise Refused(name, 'store install failed (exit %d)' % code, op, 'failed')
     installed_release_ok(deps, step, op)
@@ -977,6 +1072,15 @@ def warned(receipt):
 def say_warnings(deps, receipt, device):
     for s in warned(receipt):
         deps.say('WARNING: this release ran on %s WITHOUT a complete device-backup: %s' % (device, s.get('detail') or 'no reason recorded'))
+
+def leading_update(steps):
+    """How many steps at the start of a device's list are its backup and its update to the published release:
+    the part of the core's list that has to be done before a store app new in that release can be served."""
+    n = 0
+    for step in steps:
+        if step['verb'] == 'backup' or (step['verb'] == 'update-apply' and step['releaseId'] == PUBLISHED): n += 1
+        else: break
+    return n if any(s['verb'] == 'update-apply' for s in steps[:n]) else 0
 
 def run_device_steps(deps, receipt, steps, publications, release_id=None):
     """release_id: the id "published" means. On the core it is what the publication produced; on a member it
@@ -1307,11 +1411,43 @@ def approved_members(approval, core):
     try: return sorted(n for n in json.loads(approval['payload'])['devices'] if n != core)
     except (KeyError, TypeError, ValueError): return []
 
+MEMBER_WAIT_VERB = 'member-wait'     # the core's record of how long a member took, read back by member_wait_minutes
+
+def member_wait_minutes(deps, doc, names):
+    """How long the core waits for its members: the floor (wait_minutes) plus the health waits of the instances a member
+    deploys, or three times the longest a member took in the runs recorded on this core, whichever is more."""
+    deploys = [sum(wait_limits.readiness_limit(s['modules']) for s in steps_for(doc, n) if s.get('verb') == 'instance-deploy')
+               for n in names] or [0]
+    floor = deps.wait_minutes * 60 + max(deploys)
+    return wait_limits.measured_limit(deps.runs_dir, lambda e: e.get('verb') == MEMBER_WAIT_VERB, floor) / 60.0
+
+def nudge_dns(deps):
+    """Ask the core's DNS pass to run now (it runs every 2 min on its own) so a member's new names are published while
+    the member waits for them. Best effort: the member's own wait still decides."""
+    try: deps.run(['bash', str(deps.scripts / 'dns-reconcile.sh')], timeout=60)
+    except Exception: pass
+
+def record_members(deps, run_id, states, started, finished):
+    """One entry per member that finished, under "members" of the core's receipt (beside its own steps, never among
+    them, and without reopening the receipt): its time is what the next run's member wait is measured from."""
+    path = Path(deps.runs_dir) / run_id / 'receipt.json'
+    data = deps.read_json(path)
+    if not isinstance(data, dict): return
+    members = {m.get('key'): m for m in data.get('members', []) if isinstance(m, dict)}
+    for n, (state, step) in sorted(states.items()):
+        if state not in ('done', 'failed'): continue
+        members['member:' + n] = {'key': 'member:' + n, 'verb': MEMBER_WAIT_VERB, 'device': n, 'state': state, 'detail': step,
+                                  'startedAt': stamp_iso(started), 'finishedAt': stamp_iso(finished.get(n, deps.time()))}
+    data['members'] = [members[k] for k in sorted(members)]
+    atomic(path, data, 0o644)
+
+def stamp_iso(t): return datetime.fromtimestamp(t, timezone.utc).isoformat()
+
 def wait_for_members(deps, run_id, names, minutes):
     """Poll until every name is done/failed or the limit; one line per change; final table. Exit 0 / 1 / 3."""
     if not names: deps.say('No other devices to wait for.'); return 0
-    start, last, limit = deps.time(), {}, minutes * 60
-    deps.say('Waiting up to %g min for %s to report (they follow on their own timers).' % (minutes, ', '.join(names)))
+    start, last, limit, finished, polls = deps.time(), {}, minutes * 60, {}, 0
+    deps.say('Waiting up to %g min for %s to report (they follow on their own timers).' % (round(minutes, 1), ', '.join(names)))
     while True:
         states = member_states(deps, run_id, names)
         if states is None:
@@ -1319,8 +1455,13 @@ def wait_for_members(deps, run_id, names, minutes):
             states = {n: ('pending', '') for n in names}
         for n, v in sorted(states.items()):
             if last.get(n) != v: deps.say('%s: %s%s' % (n, v[0], ' - ' + v[1] if v[1] else '')); last[n] = v
+            if v[0] in ('done', 'failed'): finished.setdefault(n, deps.time())
         if all(v[0] in ('done', 'failed') for v in states.values()) or deps.time() - start >= limit: break
+        if polls % 4 == 0 and any(v[0] == 'running' for v in states.values()): nudge_dns(deps)
+        polls += 1
         deps.sleep(deps.poll_interval)
+    try: record_members(deps, run_id, states, start, finished)
+    except (OSError, ValueError, KeyError, TypeError): pass
     deps.say('Member results for run %s:' % run_id[:12]); member_table(deps, states)
     failed = sorted(n for n, v in states.items() if v[0] == 'failed')
     pending = sorted(n for n, v in states.items() if v[0] not in ('done', 'failed'))
@@ -1342,14 +1483,95 @@ def check_expect(deps, pk, expect, step, device):
         deps.say('REFUSED: %s on %s: expected run id %s but the packet is %s' % (step, device, expect, pk.run_id)); return False
     return True
 
-def cmd_check(deps, directory, expect=None):
+# An instance's memory, to compare with what a device reports free before the run starts.
+INSTANCE_MIB_BASE, INSTANCE_MIB_PER_MODULE, INSTANCE_MIB_PEAK = 200, 8, 2
+INSTANCE_MIB_BASED_ON = {
+    'document': 'Isle-Mesh isle-cli/scripts/release_run.py (INSTANCE_MIB_*)',
+    'where': 'live isle 2026-12-19 (docker stats) and scratch boots on pol-core 2026-12-18/19 (cgroup memory.peak)',
+    'source': 'measured: mech instance 27 modules 386 MiB steady; buildings 6 modules 214 MiB steady; '
+              'scratch boots 7 modules 338 MiB peak, 8 modules 304 MiB peak',
+    'assumptions': 'memory grows about linearly with the module count; the boot peak is at most twice the steady use',
+    'why_estimate': 'two placed instances and two scratch boots are all the measurements there are',
+    'replace_with': 'the memory each instance reports after its deploy, kept per module set in the run records',
+    'statement': 'an instance needs about 200 MiB + 8 MiB a module once up, and up to twice that while it boots',
+}
+
+def instance_mib(modules):
+    """Estimate (INSTANCE_MIB_BASED_ON): the memory an instance with these modules may take while it boots."""
+    return INSTANCE_MIB_PEAK * (INSTANCE_MIB_BASE + INSTANCE_MIB_PER_MODULE * len(modules))
+
+def fact(device, key):
+    try:
+        f = device['capability_evidence']['facts'][key]
+        return f.get('value') if f.get('status', 'observed') == 'observed' else None
+    except (KeyError, TypeError, AttributeError): return None
+
+def live_problems(deps, pk):
+    """The plan against the isle as it is now, changing nothing. -> (problems, notes). ADVISORY ONLY, like the member
+    reports it reads: it drives what isle release check --live prints and its exit code, never what a run does.
+    Every device named is known; every app installed is known to the core or brought by this packet; no name an
+    instance puts up is served by another device; each device has the memory its instances need and the disk the
+    packet needs (from what the devices last reported)."""
+    problems, notes = [], []
+    listing = list_devices(deps)
+    if listing is None: notes.append('the device list cannot be read, so devices, memory and disk were not checked')
+    by_name = {d['name']: d for d in listing or []}
+    brought = {p['app'] for p in pk.publications if p['kind'] == 'catalog'}
+    size = sum((pk.directory / rel).stat().st_size for rel in pk.files if not rel.endswith('/') and (pk.directory / rel).is_file())
+    status, body = deps.http(API + '/api/islemesh/catalog')
+    try: entries = json.loads(body)['entries'] if status == 200 else None
+    except (ValueError, KeyError, TypeError): entries = None
+    if entries is None: notes.append('the catalog cannot be read, so names were not checked against the instances on the isle')
+    served = {}
+    for e in entries or []:
+        for i in (e.get('instances') or []) if isinstance(e, dict) else []:
+            if isinstance(i, dict) and i.get('domain') and i.get('device') and not i.get('is_mock'):
+                served.setdefault(i['domain'], set()).add(i['device'])
+                for door in i.get('doors') or []:
+                    if isinstance(door, dict) and door.get('domain'): served.setdefault(door['domain'], set()).add(i['device'])
+    for device, steps in sorted(pk.doc['devices'].items()):
+        if device == '*': continue
+        d = by_name.get(device)
+        if listing is not None and d is None: problems.append('%s is not a device of this isle' % device); continue
+        if d is not None and d.get('is_mock'): problems.append('%s is a mock device' % device); continue
+        need_mib = 0
+        for s in steps:
+            if s.get('verb') == 'store-install' and s['app'] not in brought:
+                status, _ = deps.http('%s/api/islemesh/catalog/%s' % (API, s['app']))
+                if status == 404: problems.append('%s installs %s, which the core does not know and this packet does not bring' % (device, s['app']))
+            if s.get('verb') == 'instance-deploy':
+                need_mib += instance_mib(s['modules'])
+                for host in sorted(deployed_hosts([s])):
+                    others = served.get(host, set()) - {device}
+                    if others: problems.append('%s would put up %s, which %s serves now' % (device, host, ', '.join(sorted(others))))
+        if d is None: continue
+        free = fact(d, 'resources.memory_available_mib')
+        if need_mib and isinstance(free, int) and free < need_mib:
+            problems.append('%s reports %d MiB of memory free; its instances may need %d MiB while they start (estimate)' % (device, free, need_mib))
+        disk = fact(d, 'resources.root_disk_free_mib')
+        updates = any(s.get('verb') == 'update-apply' for s in steps)
+        if updates and isinstance(disk, int) and disk * 1024 * 1024 < 2 * size:
+            problems.append('%s reports %d MiB of disk free; this release needs about %d MiB there' % (device, disk, 2 * size // (1024 * 1024)))
+    for where in pk.deferred: notes.append('%s is left to the CLI the run installs on that device' % where)
+    return problems, notes
+
+def cmd_check(deps, directory, expect=None, live=False):
     try: pk = load_packet(directory)
     except PacketError as exc:
         deps.say('REFUSED: check on %s: %s' % (deps.device(), exc)); return 1
     if not check_expect(deps, pk, expect, 'check', deps.device()): return 1
     for line in summary_lines(pk.record, pk.run_id, pk.publications): deps.say(line)
+    if pk.deferred:
+        deps.say('This CLI does not know %s; the run updates those devices first and hands the rest to the CLI it installs, '
+                 'in the same command.' % ', '.join(pk.deferred))
     deps.say('Packet is valid: %d file(s) match SHA256SUMS. Nothing was changed.' % pk.checked)
-    return 0
+    if not live: return 0
+    problems, notes = live_problems(deps, pk)
+    for n in notes: deps.say('live check: note: ' + n)
+    for n in problems: deps.say('live check: PROBLEM: ' + n)
+    deps.say('live check: %s. Nothing was changed.' % ('%d problem(s); the run would stop on them' % len(problems) if problems
+                                                        else 'the isle as it is now can take this plan'))
+    return 1 if problems else 0
 
 ROLE_WORDS = {'core': 'the core', 'remote': 'a member'}
 
@@ -1598,17 +1820,50 @@ def cmd_run(deps, directory, yes, expect=None, wait=None, submitted_by=None, hel
     if not check_expect(deps, pk, expect, 'run', device): return 1
     for line in summary_lines(pk.record, pk.run_id, pk.publications): deps.say(line)
     for line in star_lines(deps, pk.doc): deps.say(line)
-    if not yes and not deps.confirm('Run this release now?'): deps.say('Not confirmed; nothing was changed.'); return 1
+    if not yes and not asked(deps, directory, pk, 'Run this release now?'): deps.say('Not confirmed; nothing was changed.'); return 1
     # One run at a time on the core: a run typed here and the intake runner (a member's packet) never overlap.
     lock = None if held else deps.try_lock(Path(deps.runs_dir) / 'run.lock')
     if lock is None and not held:
         deps.say('REFUSED: run on %s: another release run is at work on this core; try again when it has finished (isle release status)' % device); return 1
+    if held and handed_over(pk.doc, device, pk.deferred):
+        deps.say('REFUSED: run on %s: a packet offered by a member cannot hand its steps to a newer CLI (%s); run it on the core'
+                 % (device, ', '.join(pk.deferred))); return 1
     try: names = run_core(deps, pk, device, submitted_by)
+    except HandOver: names = None
     finally:
         if lock: lock.close()
+    if names is None:
+        argv = ['run', str(directory), '--yes'] + (['--expect', expect] if expect else []) \
+            + (['--no-wait'] if wait == 0 else ['--wait', '%g' % wait] if wait else [])
+        return deps.hand_over(argv)
     if not isinstance(names, list): return names
     if wait == 0: return 0
-    return wait_for_members(deps, pk.run_id, names, deps.wait_minutes if wait is None else wait)
+    return wait_for_members(deps, pk.run_id, names, member_wait_minutes(deps, pk.doc, names) if wait is None else wait)
+
+QUESTION = 'question.json'      # under runs_dir while a run waits for its one yes/no; isle release status shows it
+
+def asked(deps, directory, pk, prompt):
+    """The run's one question, asked once for the whole plan. While it waits, isle release status says so (release 105
+    sat 1.5 h at the question with nothing showing it)."""
+    path = Path(deps.runs_dir) / QUESTION
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic(path, {'pid': os.getpid(), 'since': deps.now(), 'name': pk.doc['name'], 'packet': str(directory)}, 0o644)
+    except OSError: path = None
+    try: return deps.confirm(prompt)
+    finally:
+        if path:
+            try: path.unlink()
+            except OSError: pass
+
+def waiting_question(deps):
+    """The question a run is waiting on, if its process still lives, else None."""
+    q = deps.read_json(Path(deps.runs_dir) / QUESTION)
+    if not isinstance(q, dict): return None
+    try: os.kill(int(q['pid']), 0)
+    except (KeyError, TypeError, ValueError, ProcessLookupError): return None
+    except PermissionError: pass
+    return q
 
 def run_core(deps, pk, device, submitted_by=None):
     """The core's part of one run, under the run lock. -> the approved members (a list), or the exit code of a refusal."""
@@ -1633,7 +1888,7 @@ def run_core(deps, pk, device, submitted_by=None):
                                                    '--dependencies-from', str(src.directory / p['dir'])], 'publish-dependencies')
                 e = receipt.begin('wait-served:dependencies', 'wait-served', 'wait until the dependency set of %s is served on apt.isle' % p['system'])
                 if e is not None:
-                    try: poll(deps, 'wait-served dependencies', lambda p=p: dependencies_missing(deps, p), deps.wait_limit)
+                    try: poll(deps, 'wait-served dependencies', lambda p=p: dependencies_missing(deps, p), served_limit(deps, 'wait-served:dependencies'))
                     except Refused as r:
                         receipt.end(e, r.state, r.why); raise
                     receipt.end(e, 'done', 'deps/%s lists every package file of the set, and every one answers' % p['release'])
@@ -1665,7 +1920,7 @@ def run_core(deps, pk, device, submitted_by=None):
                     deps.say('Release id assigned by publication: ' + release_id)
                 e = receipt.begin('wait-served:release', 'wait-served', 'wait until release %s is served on apt.isle' % release_id[:12])
                 if e is not None:
-                    try: poll(deps, 'wait-served release', lambda: release_missing(deps, release_id), deps.wait_limit)
+                    try: poll(deps, 'wait-served release', lambda: release_missing(deps, release_id), served_limit(deps, 'wait-served:release'))
                     except Refused as r:
                         receipt.end(e, r.state, r.why); raise
                     receipt.end(e, 'done', 'updates names the id; every package file and runtime asset answers')
@@ -1682,14 +1937,25 @@ def run_core(deps, pk, device, submitted_by=None):
                     receipt.end(e, 'failed', 'store publish failed (exit %d)' % code); raise Refused('publish ' + p['app'], 'store publish failed (exit %d)' % code, state='failed')
                 receipt.end(e, 'done', 'published manifest ' + data['manifestSha256'][:12], data=data)
                 published.append(data)
+        steps = steps_for(pk.doc, device)
+        later = handed_over(pk.doc, device, getattr(pk, 'deferred', []))
+        if release_id and (published or later):
+            # A store app that is NEW in this release is unknown to the core's backend until the core itself runs the
+            # release (the catalog entry comes with the backend image). So the core's leading backup / update steps
+            # run before the wait below; without this the wait could never end (release 105, 2026-12-18).
+            run_device_steps(deps, receipt, steps[:leading_update(steps)], published, release_id)
+            if later:
+                deps.say('Core %s is on the published release; its CLI now runs the rest of the plan (%s), in this same command.'
+                         % (device, ', '.join(later)))
+                raise HandOver()
         for data in published:
             e = receipt.begin('wait-served:' + data['app'], 'wait-served', 'wait until %s is served on apt.isle' % data['app'])
             if e is None: continue
-            try: poll(deps, 'wait-served ' + data['app'], lambda d=data: served_missing(deps, d['app'], d['manifestSha256'], d['url']), deps.wait_limit)
+            try: poll(deps, 'wait-served ' + data['app'], lambda d=data: served_missing(deps, d['app'], d['manifestSha256'], d['url']), served_limit(deps, 'wait-served:' + data['app']))
             except Refused as r:
                 receipt.end(e, r.state, r.why); raise
             receipt.end(e, 'done', 'descriptor and every URL answer')
-        run_device_steps(deps, receipt, steps_for(pk.doc, device), published, release_id)
+        run_device_steps(deps, receipt, steps, published, release_id)    # steps done above are skipped
         e = receipt.begin('announce', 'announce', 'sign the approval and write the run record into the core release notice')
         run_json = deps.read_json(receipt.dir / 'run.json') or {}
         if e is None and run_json.get('approval'): e = None
@@ -1751,8 +2017,10 @@ def cmd_follow(deps, yes, auto=False):
     if lock is None:
         if auto: return 0
         deps.say('REFUSED: follow on %s: another release follow is already running on this device; try again when it has finished' % device); return 1
-    try: return follow_locked(deps, device, yes, auto)
+    try: code = follow_locked(deps, device, yes, auto)
+    except HandOver: code = None
     finally: lock.close()
+    return deps.hand_over(['follow', '--auto' if auto else '--yes']) if code is None else code
 
 def follow_locked(deps, device, yes, auto):
     deps.preload()
@@ -1814,6 +2082,11 @@ def follow_locked(deps, device, yes, auto):
         for key in ('halted', 'needs', 'waiting'): receipt.data.pop(key, None)
     receipt.save()
     try:
+        later = handed_over(record['packet'], device, validate_doc(record['packet'], hand_over=may_hand_over()))
+        if later:
+            run_device_steps(deps, receipt, steps[:leading_update(steps)], pubs, signed_release)
+            deps.say('%s is on the published release; its new CLI runs the rest (%s).' % (device, ', '.join(later)))
+            raise HandOver()
         run_device_steps(deps, receipt, steps, pubs, signed_release)
         if not run_verify(deps, receipt, verify_for(record['packet'], device)):
             raise Refused('verify', 'a verify check failed (see receipt)', state='failed')
@@ -1845,6 +2118,9 @@ def cmd_status(deps, run_id=None):
     root = Path(deps.runs_dir)
     ids = [run_id] if run_id else sorted(p.name for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
     if run_id and not HEX64.fullmatch(run_id): deps.say('REFUSED: status: invalid run id'); return 1
+    q = waiting_question(deps)
+    if q: deps.say('WAITING FOR AN ANSWER: the run "%s" (packet %s) asks "Run this release now? [y/N]" at the terminal where it '
+                   'was typed, since %s. Nothing has been changed yet; answer there.' % (q.get('name'), q.get('packet'), q.get('since')))
     if not ids: deps.say('No release runs recorded on this device.')
     for rid in ids:
         r = deps.read_json(root / rid / 'receipt.json')
@@ -1857,6 +2133,7 @@ def cmd_status(deps, run_id=None):
         for s in r['steps']:
             deps.say('  %-8s %s%s%s' % (s['state'], s['summary'], ' [op %s]' % s['operationId'] if s.get('operationId') else '', ' - ' + s['detail'] if s.get('detail') else ''))
         for v in r.get('verify', []): deps.say('  verify %-7s %s %s' % (v['state'], v['url'], v.get('detail', '')))
+        for m in r.get('members', []): deps.say('  member %-7s %s %s' % (m.get('state'), m.get('device'), m.get('detail', '')))
     if deps.mode() == 'core':
         try: announced = deps.read_notice().get('run')
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc: announced = None; deps.say('Core notice unreadable: %s' % exc)
@@ -1881,6 +2158,7 @@ HELP = """isle release - one reviewed release across the isle (slice 2)
   isle release build <out-dir> --store-app <device>:<folder>...   no sudo: a packet that holds store apps and nothing else
   isle release build <out-dir> --dependencies <set dir>  no sudo: a packet that holds one dependency set and nothing else
   isle release check <packet-dir> [--expect <run-id>]    read-only: validate the packet, say what would happen
+  isle release check <packet-dir> --live                 also read the isle as it is now: devices, apps, names, memory, disk
   sudo isle release run <packet-dir> [--yes] [--expect <run-id>] [--wait <minutes> | --no-wait]
         core: copy the packet to a root-owned directory, publish (fixed order: a dependency set, runtime images, packages, catalog apps),
         wait until served, run own steps, sign the approval, announce, then wait (default 30 min) for the approved
@@ -1943,14 +2221,14 @@ def main(argv, deps=None):
         if cmd == 'build':
             import release_build
             return release_build.main(rest)
-        spec = {'check': ((), ('--expect',)), 'run': (('--yes', '--no-wait'), ('--expect', '--wait')),
+        spec = {'check': (('--live',), ('--expect',)), 'run': (('--yes', '--no-wait'), ('--expect', '--wait')),
                 'follow': (('--yes', '--auto'), ()), 'status': ((), ()), 'approval-key': ((), ()), 'setting': ((), ()),
                 'intake': (('--auto',), ()), 'offer': ((), ())}
         if cmd in spec:
             pos, o = parse_args(rest, *spec[cmd])
             expect = o.get('--expect')
             if expect is not None and not HEX64.fullmatch(expect): deps.say('REFUSED: %s: --expect needs a 64-hex run id' % cmd); return 2
-            if cmd == 'check' and len(pos) == 1: return cmd_check(deps, pos[0], expect)
+            if cmd == 'check' and len(pos) == 1: return cmd_check(deps, pos[0], expect, '--live' in o)
             if cmd == 'run' and len(pos) == 1:
                 if '--wait' in o and '--no-wait' in o: raise ValueError('use --wait or --no-wait, not both')
                 wait = 0 if '--no-wait' in o else None

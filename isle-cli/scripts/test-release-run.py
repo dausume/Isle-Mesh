@@ -158,6 +158,7 @@ class Fake(rr.Deps):
         self.status_stage = None
         self.modules_ok_after, self.updates_body, self.http_log = 0, None, []
         self.apt_ok_after = 0                                  # apt.isle away until then (its device following too)
+        self.catalog_needs_update = False                      # the backend knows the app only after this device's update
         self.modules_stuck = ()
         self.inspect_image, self.publish_rc = IMG, 0
         self.deps_rc, self.deps_published, self.deps_after, self.deps_unlisted, self.deps_wrong, self.deps_others = 0, None, 0, set(), {}, []
@@ -201,6 +202,7 @@ class Fake(rr.Deps):
         joined = ' '.join(argv)
         if argv[0] == 'openssl': return super().run(argv, stream, timeout)
         if argv[:2] == ['systemctl', 'start']: self.reports.append(list(argv)); return 0, ''
+        if argv[0] == 'bash' and argv[1].endswith('dns-reconcile.sh'): self.events.append('dns-reconcile'); return 0, ''
         if argv[0] == 'bash' and argv[1].endswith('update.sh') and argv[2] == 'publish-runtime':
             self.events.append('publish-runtime'); self.publish_argv = getattr(self, 'publish_argv', []) + [argv]
             if self.runtime_rc: return self.runtime_rc, 'boom'
@@ -286,6 +288,7 @@ class Fake(rr.Deps):
         if self.updates_down and url.endswith('/api/islemesh/updates'): return 0, b'no answer'
         if url == 'https://apt.isle/InRelease': return (200, b'') if age >= self.apt_ok_after else (0, b'connection refused')
         if url.endswith('/api/islemesh/catalog/' + APP):
+            if self.catalog_needs_update and not any(c[-3:-1] == ['update', 'apply'] for c in self.argv): return 404, b'{"ok": false}'
             sha = MSHA if age >= self.descriptor_after else OLDSHA
             return 200, json.dumps({'ok': True, 'entry': {'install_plan': {'release': {'sha256': sha, 'url': MURL}}}}).encode()
         if url == MURL: return 200, b'' if head else MANIFEST
@@ -1276,6 +1279,25 @@ def check_refusal(t, needle, **kw):
     assert code == 1 and needle in ' '.join(f.said), (needle, f.said)
 
 @test
+def an_app_new_in_the_release_is_waited_for_after_the_core_updated():
+    """Release 105: the core's backend learns a new store app from the release itself, so the core updates first."""
+    def order(doc): doc['devices']['core1'] = [{'verb': 'backup'}, {'verb': 'update-apply', 'releaseId': 'published'},
+                                               {'verb': 'store-install', 'app': APP, 'version': VER, 'manifestSha256': MSHA}]
+    with tmp() as t:
+        d = full_packet(t, mutate=order); f = Fake(t); f.catalog_needs_update = True
+        assert rr.main(['run', str(d)], f) == 0, f.said
+        rid = f.notice['run']['runId']; receipt = json.loads((f.runs_dir / rid / 'receipt.json').read_text())
+        keys = [s['key'] for s in receipt['steps']]
+        assert keys.index('step:1:update-apply') < keys.index('wait-served:' + APP) < keys.index('step:2:store-install'), keys
+        assert len([k for k in keys if k.startswith('step:')]) == 3 and receipt['state'] == 'done', keys
+    with tmp() as t:        # the install listed first (an app the core already knows): nothing is moved
+        d = full_packet(t); f = Fake(t)
+        assert rr.main(['run', str(d)], f) == 0, f.said
+        rid = f.notice['run']['runId']; keys = [s['key'] for s in json.loads((f.runs_dir / rid / 'receipt.json').read_text())['steps']]
+        assert keys.index('wait-served:' + APP) < keys.index('step:0:store-install') < keys.index('step:1:update-apply'), keys
+    assert rr.leading_update([{'verb': 'backup'}, {'verb': 'store-install'}]) == 0      # a backup alone moves nothing
+
+@test
 def full_packet_checks_and_summary_says_the_id_is_assigned_at_publication():
     with tmp() as t:
         d = full_packet(t); f = Fake(t)
@@ -1797,8 +1819,12 @@ def instance_deploy_starts_once_with_the_whole_list_and_checks_every_module():
     with tmp() as t:        # the wait is sized to the list: 600 s and 45 s a module
         d, f = deploy_world(t, modules_ok_after=700)
         assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 0, f.said
-        d2, f2 = deploy_world(t + '/b', modules_ok_after=600 + 45 * 3 + 60)
-        assert rr.main(['run', str(d2), '--yes', '--no-wait'], f2) == 1 and 'instance mech ready' in refused(f2)[0] and 'a' * 32 in ''.join(f2.said)
+        d2, f2 = deploy_world(t + '/b', modules_ok_after=600 + 45 * 3 + 60)          # past the budget: resumed once, by itself
+        assert rr.main(['run', str(d2), '--yes', '--no-wait'], f2) == 0, f2.said
+        assert any('ran out' in l and 'Resuming once' in l for l in f2.said), f2.said
+        limit = 600 + 45 * 3
+        d3, f3 = deploy_world(t + '/c', modules_ok_after=limit + limit // 2 + 60)     # past the budget and its one resume
+        assert rr.main(['run', str(d3), '--yes', '--no-wait'], f3) == 1 and 'instance mech ready' in refused(f3)[0] and 'a' * 32 in ''.join(f3.said)
 
 @test
 def instance_deploy_that_gave_up_on_health_is_waited_for_and_finished_by_the_same_operation():
@@ -2124,6 +2150,199 @@ def the_notice_writer_replaces_the_start_setting_and_keeps_the_run():
         assert write(['packages'], '[]').returncode != 0 and notice.read_text() == before      # only the named keys may be replaced
         p = write(['intake'], '{"answers": {}}'); assert p.returncode == 0, p.stderr           # the core's answers to offered packets
         assert json.loads(notice.read_text())['intake'] == {'answers': {}} and json.loads(notice.read_text())['run'] == {'runId': 'y'}
+
+# ---- revisions after release 105: one file enough, measured budgets, a definite no stops at once
+import wait_limits as wl
+
+@test
+def a_definite_no_from_the_catalog_stops_the_wait_with_the_reason():
+    """Release 105 waited 40 min for a store app the core's backend had no entry for. A 404 now stops after the grace."""
+    def install_first(doc): doc['devices']['core1'] = [{'verb': 'store-install', 'app': APP, 'version': VER, 'manifestSha256': MSHA},
+                                                       {'verb': 'update-apply', 'releaseId': 'published'}]
+    with tmp() as t:
+        d = full_packet(t, mutate=install_first); f = Fake(t); f.catalog_needs_update = True
+        start = f.clock
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 1
+        why = refused(f)[0]
+        assert 'waiting cannot help' in why and 'no catalog entry for ' + APP in why and "update-apply before its store-install" in why, why
+        assert f.clock - start < f.definite_grace + 4 * f.poll_interval + 3600, f.clock - start    # not the whole wait limit
+        assert 'install' not in f.events
+    with tmp() as t:        # a slow yes (an old descriptor) is still waited for
+        d = make_packet(t); f = Fake(t); f.descriptor_after = 600
+        assert rr.main(['run', str(d), '--yes', '--no-wait'], f) == 0, f.said
+
+@test
+def a_check_of_a_name_another_device_deploys_runs_on_that_device():
+    """Release 105's placement: the core checked buildings.isle before econ-core had started; that check is econ-core's."""
+    doc = {'devices': {'core1': [{'verb': 'instance-deploy', 'instance': 'mech', 'modules': ['islemesh']}],
+                       'member1': [{'verb': 'instance-deploy', 'instance': 'buildings', 'modules': ['islemesh']}]},
+           'verify': [{'url': 'https://api.mech.isle/api/health'}, {'url': 'https://buildings.isle/'},
+                      {'url': 'https://api.buildings.isle/api/health'}, {'url': 'https://elsewhere.isle/'},
+                      {'url': 'https://buildings.isle/x', 'device': 'core1'}]}
+    core = [c['url'] for c in rr.verify_for(doc, 'core1')]
+    member = [c['url'] for c in rr.verify_for(doc, 'member1')]
+    assert core == ['https://api.mech.isle/api/health', 'https://elsewhere.isle/', 'https://buildings.isle/x'], core
+    assert member == ['https://buildings.isle/', 'https://api.buildings.isle/api/health', 'https://elsewhere.isle/'], member
+    assert rr.check_owner(doc, {'url': 'https://buildings.isle/'}) == 'member1' and rr.check_owner(doc, {'url': 'https://x.isle/'}) is None
+
+@test
+def the_question_shows_in_status_while_the_run_waits_for_it():
+    with tmp() as t:
+        d = make_packet(t); f = Fake(t); seen = []
+        def confirm(prompt):
+            g = Fake(t); g.runs_dir = f.runs_dir; rr.cmd_status(g); seen.extend(g.said); return False
+        f.confirm = confirm
+        assert rr.main(['run', str(d)], f) == 1 and 'Not confirmed; nothing was changed.' in f.said
+        assert any(l.startswith('WAITING FOR AN ANSWER') and 'Run this release now?' in l and 'test run' in l for l in seen), seen
+        assert not (f.runs_dir / rr.QUESTION).exists()                 # answered: the record is gone
+        g = Fake(t); g.runs_dir = f.runs_dir; rr.cmd_status(g)
+        assert not any('WAITING FOR AN ANSWER' in l for l in g.said), g.said
+
+@test
+def members_are_waited_for_by_their_measured_time_and_the_dns_pass_is_nudged():
+    with tmp() as t:
+        d = make_packet(t); f = Fake(t)
+        f.member_state = {'member1': lambda age: 'running' if age < 400 else 'done'}
+        assert rr.main(['run', str(d), '--yes'], f) == 0, f.said
+        assert 'dns-reconcile' in f.events                                 # the core's DNS pass ran while member1 worked
+        rid = f.notice['run']['runId']; receipt = json.loads((f.runs_dir / rid / 'receipt.json').read_text())
+        assert receipt['state'] == 'done' and [m['device'] for m in receipt['members']] == ['member1'], receipt.get('members')
+        assert all(not s['key'].startswith('member:') for s in receipt['steps'])
+        took = wl.measured(f.runs_dir, lambda e: e.get('verb') == rr.MEMBER_WAIT_VERB)
+        assert took and took >= 300, took
+    with tmp() as t:        # the floor grows with the instances a member deploys; records raise it to three times the longest
+        f = Fake(t)
+        doc = {'devices': {'core1': [], 'member1': [{'verb': 'instance-deploy', 'instance': 'b', 'modules': ['a', 'b', 'c', 'd']}]}}
+        assert rr.member_wait_minutes(f, doc, ['member1']) == (30 * 60 + 600 + 45 * 4) / 60.0
+        run = f.runs_dir / ('c' * 64); run.mkdir(parents=True)
+        (run / 'receipt.json').write_text(json.dumps({'steps': [], 'members': [{'verb': rr.MEMBER_WAIT_VERB, 'state': 'done',
+            'startedAt': '2026-12-19T10:00:00+00:00', 'finishedAt': '2026-12-19T11:00:00+00:00'}]}))
+        assert rr.member_wait_minutes(f, doc, ['member1']) == 180.0
+
+@test
+def served_waits_take_three_times_the_longest_recorded_and_never_less_than_the_floor():
+    with tmp() as t:
+        f = Fake(t); f.wait_limit = 2400
+        assert rr.served_limit(f, 'wait-served:release') == 2400                      # nothing recorded: the floor
+        run = f.runs_dir / ('d' * 64); run.mkdir(parents=True)
+        step = lambda key, a, b, state='done': {'key': key, 'verb': 'wait-served', 'state': state,
+                                                'startedAt': '2026-12-19T10:%02d:00+00:00' % a, 'finishedAt': '2026-12-19T10:%02d:00+00:00' % b}
+        (run / 'receipt.json').write_text(json.dumps({'steps': [step('wait-served:release', 0, 15), step('wait-served:baybe', 0, 20),
+                                                                step('wait-served:other', 0, 59, 'failed')]}))
+        assert rr.served_limit(f, 'wait-served:release') == 2700                      # 15 min x 3
+        assert rr.served_limit(f, 'wait-served:new-app') == 3600                      # any store app's: 20 min x 3 (a failed one does not count)
+        assert rr.served_limit(f, 'wait-served:dependencies') == 2400
+
+@test
+def one_place_for_the_deploy_waits():
+    assert wl.readiness_limit(27) == 600 + 45 * 27 == wl.readiness_limit('27') == wl.readiness_limit(','.join(['m'] * 27))
+    assert wl.readiness_limit(['a', 'b']) == 690 and wl.readiness_limit() == 600
+    assert rr.Deps.deploy_limit == wl.READINESS_BASE and rr.Deps.deploy_limit_per_module == wl.READINESS_PER_MODULE
+    assert wl.DNS_WAIT >= 2 * 120                                                     # two of the core's DNS passes
+    import inspect, provider_readiness, dns_publication
+    assert inspect.signature(dns_publication.publish).parameters['timeout'].default == wl.DNS_WAIT
+    assert inspect.signature(provider_readiness.wait).parameters['timeout'].default is None
+    sh = (Path(__file__).resolve().parent / 'polari.sh').read_text()
+    assert 'provider_readiness.py" "$BACKEND_URL/api/health" --modules' in sh
+    rec = (Path(__file__).resolve().parent / 'reconcile.sh').read_text().strip().splitlines()
+    assert any('capabilities.py" status --publish' in l and '--periodic' in l for l in rec) and 'WARNING' in rec[-1], rec[-3:]
+
+@test
+def a_step_the_installed_cli_does_not_know_is_run_by_the_cli_the_run_installs():
+    """Release 105: the 104 core refused instance-deploy, so the placement became a second packet. Now one packet:
+    the old CLI publishes, updates the core, and hands the rest to the new CLI in the same command."""
+    plan = lambda doc: doc['devices'].update(core1=[{'verb': 'backup'}, {'verb': 'update-apply', 'releaseId': 'published'},
+                                                    {'verb': 'instance-deploy', 'instance': 'mech', 'modules': ['islemesh', 'mod_a']}])
+    old_cli = dict(rr.STEP_KEYS); del old_cli['instance-deploy']
+    new_cli = dict(rr.STEP_KEYS)
+    with tmp() as t:
+        d = full_packet(t, mutate=plan, verify=[])
+        f = Fake(t); f.allow_module = True; f.handed = []
+        def hand_over(argv):
+            f.handed.append(list(argv)); rr.STEP_KEYS.clear(); rr.STEP_KEYS.update(new_cli)
+            os.environ[rr.HANDED_OVER_ENV] = '1'
+            try: return rr.main(argv, f)
+            finally: os.environ.pop(rr.HANDED_OVER_ENV, None)
+        f.hand_over = hand_over
+        rr.STEP_KEYS.clear(); rr.STEP_KEYS.update(old_cli)
+        try:
+            assert rr.main(['check', str(d)], f) == 0 and any('does not know devices.core1[2]' in l for l in f.said), f.said
+            assert rr.main(['run', str(d), '--no-wait'], f) == 0, f.said
+        finally: rr.STEP_KEYS.clear(); rr.STEP_KEYS.update(new_cli)
+        assert f.handed == [['run', str(d), '--yes', '--no-wait']], f.handed           # one question, asked once
+        assert f.events.count('confirm') == 1 and f.events.count('update') == 1 and f.events.count('publish-debs') == 1, f.events
+        assert f.events.index('update') < f.events.index('instance-deploy'), f.events
+        rid = f.notice['run']['runId']; receipt = json.loads((f.runs_dir / rid / 'receipt.json').read_text())
+        assert receipt['state'] == 'done' and [s['verb'] for s in receipt['steps'] if s['key'].startswith('step:')] == \
+            ['backup', 'update-apply', 'instance-deploy'], receipt['steps']
+    for bad in (lambda doc: doc['devices'].update(core1=[{'verb': 'instance-deploy', 'instance': 'mech', 'modules': ['islemesh']},
+                                                         {'verb': 'update-apply', 'releaseId': 'published'}]),     # unknown before the update
+                lambda doc: doc['devices'].update(core1=[{'verb': 'no-such-verb'}])):                              # no update at all
+        with tmp() as t:
+            d = full_packet(t, mutate=bad); f = Fake(t)
+            rr.STEP_KEYS.clear(); rr.STEP_KEYS.update(old_cli)
+            try: assert rr.main(['check', str(d)], f) == 1 and 'unknown step verb' in refused(f)[0] and 'in its first steps' in refused(f)[0], f.said
+            finally: rr.STEP_KEYS.clear(); rr.STEP_KEYS.update(new_cli)
+    with tmp() as t:        # the CLI handed over to must know every step itself: nothing is handed over twice
+        d = full_packet(t, mutate=lambda doc: doc['devices'].update(core1=[{'verb': 'update-apply', 'releaseId': 'published'},
+                                                                           {'verb': 'no-such-verb'}])); f = Fake(t)
+        os.environ[rr.HANDED_OVER_ENV] = '1'
+        try: assert rr.main(['check', str(d)], f) == 1 and "unknown step verb 'no-such-verb'" in refused(f)[0], f.said
+        finally: os.environ.pop(rr.HANDED_OVER_ENV, None)
+
+@test
+def a_member_hands_its_unknown_steps_to_the_cli_its_update_installed():
+    plan = lambda doc: doc['devices'].update(member1=[{'verb': 'update-apply', 'releaseId': 'published'},
+                                                      {'verb': 'instance-deploy', 'instance': 'buildings', 'modules': ['islemesh']}])
+    old_cli = dict(rr.STEP_KEYS); del old_cli['instance-deploy']
+    new_cli = dict(rr.STEP_KEYS)
+    with tmp() as t:
+        d = full_packet(t, mutate=plan, verify=[]); pk = rr.load_packet(d)
+        f = Fake(t, 'remote', 'member1'); f.allow_module = True; f.handed = []
+        s = signer(f)
+        approval, _ = rr.make_approval(s, pk.run_id, PUBS, rr.resolve_devices(s, pk.doc, 'core1'), release_id='e' * 64)
+        f.updates_body = {'runId': pk.run_id, 'name': 'test run', 'createdAt': 'T0', 'devices': pk.doc['devices'], 'verify': [],
+                          'publications': PUBS, 'record': pk.record, 'approval': approval}
+        def hand_over(argv):
+            f.handed.append(list(argv)); rr.STEP_KEYS.clear(); rr.STEP_KEYS.update(new_cli)
+            os.environ[rr.HANDED_OVER_ENV] = '1'
+            try: return rr.main(argv, f)
+            finally: os.environ.pop(rr.HANDED_OVER_ENV, None)
+        f.hand_over = hand_over
+        rr.STEP_KEYS.clear(); rr.STEP_KEYS.update(old_cli)
+        try: assert rr.main(['follow', '--auto'], f) == 0, f.said
+        finally: rr.STEP_KEYS.clear(); rr.STEP_KEYS.update(new_cli)
+        assert f.handed == [['follow', '--auto']] and f.events == ['update', 'instance-deploy'], (f.handed, f.events, f.said)
+        receipt = json.loads((f.runs_dir / pk.run_id / 'receipt.json').read_text())
+        assert receipt['state'] == 'done' and [s['verb'] for s in receipt['steps']] == ['update-apply', 'instance-deploy'], receipt
+
+@test
+def the_live_check_reads_the_isle_and_changes_nothing():
+    def plan(doc):
+        doc['devices'] = {'core1': [{'verb': 'store-install', 'app': 'unknown-app', 'version': '1', 'manifestSha256': MSHA},
+                                    {'verb': 'instance-deploy', 'instance': 'mech', 'modules': ['m%d' % i for i in range(27)]}],
+                          'member1': [{'verb': 'instance-deploy', 'instance': 'buildings', 'modules': ['islemesh']}],
+                          'ghost': []}
+    with tmp() as t:
+        d = make_packet(t, mutate=plan, verify=[]); f = Fake(t)
+        f.device_list[0]['capability_evidence'] = {'facts': {'resources.memory_available_mib': {'status': 'observed', 'value': 500}}}
+        real = f.http
+        def http(url, head=False):
+            if url.endswith('/api/islemesh/catalog'):
+                return 200, json.dumps({'ok': True, 'entries': [{'name': 'polari', 'instances': [
+                    {'device': 'member2', 'domain': 'api.buildings.isle', 'doors': [{'name': 'frontend', 'domain': 'buildings.isle'}]}]}]}).encode()
+            return real(url, head)
+        f.http = http
+        assert rr.main(['check', str(d)], f) == 0 and not any(l.startswith('live check') for l in f.said)    # without --live: the packet only
+        f.said.clear()
+        assert rr.main(['check', str(d), '--live'], f) == 1, f.said
+        text = '\n'.join(l for l in f.said if 'PROBLEM' in l)
+        assert 'ghost is not a device of this isle' in text, text
+        assert 'core1 installs unknown-app, which the core does not know and this packet does not bring' in text, text
+        assert 'member1 would put up api.buildings.isle, which member2 serves now' in text and 'buildings.isle, which member2' in text, text
+        assert 'core1 reports 500 MiB of memory free; its instances may need %d MiB' % rr.instance_mib(range(27)) in text, text
+        assert not f.events and not f.argv, (f.events, f.argv)                               # nothing ran
+    assert set(rr.INSTANCE_MIB_BASED_ON) == {'document', 'where', 'source', 'assumptions', 'why_estimate', 'replace_with', 'statement'}
 
 failed = [n for n, e in RESULTS if e]
 print('\n%d passed, %d failed' % (len(RESULTS) - len(failed), len(failed)))
