@@ -2247,6 +2247,75 @@ def one_place_for_the_deploy_waits():
     rec = (Path(__file__).resolve().parent / 'reconcile.sh').read_text().strip().splitlines()
     assert any('capabilities.py" status --publish' in l and '--periodic' in l for l in rec) and 'WARNING' in rec[-1], rec[-3:]
 
+@test
+def a_step_the_installed_cli_does_not_know_is_run_by_the_cli_the_run_installs():
+    """Release 105: the 104 core refused instance-deploy, so the placement became a second packet. Now one packet:
+    the old CLI publishes, updates the core, and hands the rest to the new CLI in the same command."""
+    plan = lambda doc: doc['devices'].update(core1=[{'verb': 'backup'}, {'verb': 'update-apply', 'releaseId': 'published'},
+                                                    {'verb': 'instance-deploy', 'instance': 'mech', 'modules': ['islemesh', 'mod_a']}])
+    old_cli = dict(rr.STEP_KEYS); del old_cli['instance-deploy']
+    new_cli = dict(rr.STEP_KEYS)
+    with tmp() as t:
+        d = full_packet(t, mutate=plan, verify=[])
+        f = Fake(t); f.allow_module = True; f.handed = []
+        def hand_over(argv):
+            f.handed.append(list(argv)); rr.STEP_KEYS.clear(); rr.STEP_KEYS.update(new_cli)
+            os.environ[rr.HANDED_OVER_ENV] = '1'
+            try: return rr.main(argv, f)
+            finally: os.environ.pop(rr.HANDED_OVER_ENV, None)
+        f.hand_over = hand_over
+        rr.STEP_KEYS.clear(); rr.STEP_KEYS.update(old_cli)
+        try:
+            assert rr.main(['check', str(d)], f) == 0 and any('does not know devices.core1[2]' in l for l in f.said), f.said
+            assert rr.main(['run', str(d), '--no-wait'], f) == 0, f.said
+        finally: rr.STEP_KEYS.clear(); rr.STEP_KEYS.update(new_cli)
+        assert f.handed == [['run', str(d), '--yes', '--no-wait']], f.handed           # one question, asked once
+        assert f.events.count('confirm') == 1 and f.events.count('update') == 1 and f.events.count('publish-debs') == 1, f.events
+        assert f.events.index('update') < f.events.index('instance-deploy'), f.events
+        rid = f.notice['run']['runId']; receipt = json.loads((f.runs_dir / rid / 'receipt.json').read_text())
+        assert receipt['state'] == 'done' and [s['verb'] for s in receipt['steps'] if s['key'].startswith('step:')] == \
+            ['backup', 'update-apply', 'instance-deploy'], receipt['steps']
+    for bad in (lambda doc: doc['devices'].update(core1=[{'verb': 'instance-deploy', 'instance': 'mech', 'modules': ['islemesh']},
+                                                         {'verb': 'update-apply', 'releaseId': 'published'}]),     # unknown before the update
+                lambda doc: doc['devices'].update(core1=[{'verb': 'no-such-verb'}])):                              # no update at all
+        with tmp() as t:
+            d = full_packet(t, mutate=bad); f = Fake(t)
+            rr.STEP_KEYS.clear(); rr.STEP_KEYS.update(old_cli)
+            try: assert rr.main(['check', str(d)], f) == 1 and 'unknown step verb' in refused(f)[0] and 'in its first steps' in refused(f)[0], f.said
+            finally: rr.STEP_KEYS.clear(); rr.STEP_KEYS.update(new_cli)
+    with tmp() as t:        # the CLI handed over to must know every step itself: nothing is handed over twice
+        d = full_packet(t, mutate=lambda doc: doc['devices'].update(core1=[{'verb': 'update-apply', 'releaseId': 'published'},
+                                                                           {'verb': 'no-such-verb'}])); f = Fake(t)
+        os.environ[rr.HANDED_OVER_ENV] = '1'
+        try: assert rr.main(['check', str(d)], f) == 1 and "unknown step verb 'no-such-verb'" in refused(f)[0], f.said
+        finally: os.environ.pop(rr.HANDED_OVER_ENV, None)
+
+@test
+def a_member_hands_its_unknown_steps_to_the_cli_its_update_installed():
+    plan = lambda doc: doc['devices'].update(member1=[{'verb': 'update-apply', 'releaseId': 'published'},
+                                                      {'verb': 'instance-deploy', 'instance': 'buildings', 'modules': ['islemesh']}])
+    old_cli = dict(rr.STEP_KEYS); del old_cli['instance-deploy']
+    new_cli = dict(rr.STEP_KEYS)
+    with tmp() as t:
+        d = full_packet(t, mutate=plan, verify=[]); pk = rr.load_packet(d)
+        f = Fake(t, 'remote', 'member1'); f.allow_module = True; f.handed = []
+        s = signer(f)
+        approval, _ = rr.make_approval(s, pk.run_id, PUBS, rr.resolve_devices(s, pk.doc, 'core1'), release_id='e' * 64)
+        f.updates_body = {'runId': pk.run_id, 'name': 'test run', 'createdAt': 'T0', 'devices': pk.doc['devices'], 'verify': [],
+                          'publications': PUBS, 'record': pk.record, 'approval': approval}
+        def hand_over(argv):
+            f.handed.append(list(argv)); rr.STEP_KEYS.clear(); rr.STEP_KEYS.update(new_cli)
+            os.environ[rr.HANDED_OVER_ENV] = '1'
+            try: return rr.main(argv, f)
+            finally: os.environ.pop(rr.HANDED_OVER_ENV, None)
+        f.hand_over = hand_over
+        rr.STEP_KEYS.clear(); rr.STEP_KEYS.update(old_cli)
+        try: assert rr.main(['follow', '--auto'], f) == 0, f.said
+        finally: rr.STEP_KEYS.clear(); rr.STEP_KEYS.update(new_cli)
+        assert f.handed == [['follow', '--auto']] and f.events == ['update', 'instance-deploy'], (f.handed, f.events, f.said)
+        receipt = json.loads((f.runs_dir / pk.run_id / 'receipt.json').read_text())
+        assert receipt['state'] == 'done' and [s['verb'] for s in receipt['steps']] == ['update-apply', 'instance-deploy'], receipt
+
 failed = [n for n, e in RESULTS if e]
 print('\n%d passed, %d failed' % (len(RESULTS) - len(failed), len(failed)))
 sys.exit(1 if failed else 0)

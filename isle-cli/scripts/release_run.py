@@ -71,6 +71,11 @@ class PacketError(ValueError):
     """The packet is not acceptable; nothing was changed."""
 
 
+class HandOver(Exception):
+    """This device has updated to the release the run publishes; the rest of its steps (some unknown to this CLI) are
+    run by the CLI that update installed, in the same command (Deps.hand_over)."""
+
+
 class Refused(Exception):
     def __init__(self, step, why, operation=None, state='refused'):
         super().__init__(why)
@@ -104,6 +109,12 @@ class Deps:
     def sleep(self, seconds): time.sleep(seconds)
     def now(self): return datetime.now(timezone.utc).isoformat()
     def is_root(self): return os.geteuid() == 0
+
+    def hand_over(self, argv):
+        """Replace this process with the release_run.py the update just installed, same arguments; it resumes the run
+        from the receipts (steps already done are skipped). Locks held here close with this process image."""
+        env = dict(os.environ, **{HANDED_OVER_ENV: '1'})
+        os.execve(sys.executable, [sys.executable, str(SCRIPTS / 'release_run.py')] + list(argv), env)
 
     def preload(self):
         """Import every sibling module this file needs BEFORE the first step: `update apply` replaces the package
@@ -274,7 +285,16 @@ MODULE = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]{0,127}\Z')
 ROLES = ('both', 'backend', 'frontend')
 MODULES_MOST = 200
 
-def validate_step(step, where):
+#: A step this CLI does not know may be left to the CLI the same run installs (handing over, see hand_over_steps): it
+#: must have this shape, and the device must update to the published release before it.
+VERB_SHAPE = re.compile(r'[a-z][a-z0-9-]{0,40}\Z')
+#: set in the process a run hands over to: that CLI must know every step itself, so nothing is handed over twice
+HANDED_OVER_ENV = 'ISLE_RELEASE_HANDED_OVER'
+
+def validate_step(step, where, unknown=None):
+    if unknown is not None and isinstance(step, dict) and isinstance(step.get('verb'), str) and step['verb'] not in STEP_KEYS \
+            and VERB_SHAPE.fullmatch(step['verb']):
+        unknown.append(where); return
     if not isinstance(step, dict) or step.get('verb') not in STEP_KEYS:
         raise PacketError('%s: unknown step verb %r' % (where, step.get('verb') if isinstance(step, dict) else step))
     allowed, required = STEP_KEYS[step['verb']]
@@ -310,8 +330,13 @@ def validate_step(step, where):
         # a module name may carry an underscore (buildings_homes, uno_core_demo): the journal's own rule, not the rule of an app name
         _match(step['instance'], NAME, where + ' instance'); _match(step['module'], MODULE, where + ' module')
 
-def validate_doc(doc):
-    """Closed schema for release-run.json. Raises PacketError on the first problem."""
+def may_hand_over():
+    return os.environ.get(HANDED_OVER_ENV) != '1'
+
+def validate_doc(doc, hand_over=False):
+    """Closed schema for release-run.json. Raises PacketError on the first problem. -> the steps (as "devices.<d>[<i>]")
+    this CLI does not know and leaves to the CLI the run installs; only with hand_over, and only where that is safe."""
+    unknown = [] if hand_over else None
     _closed(doc, {'schemaVersion', 'name', 'publish', 'devices', 'verify'}, {'schemaVersion', 'name', 'devices'}, 'release-run.json')
     if doc['schemaVersion'] != 1 or isinstance(doc['schemaVersion'], bool): raise PacketError('unsupported schemaVersion')
     _match(doc['name'], RUN_NAME, 'name')
@@ -342,7 +367,7 @@ def validate_doc(doc):
         if device != '*' and not NAME.fullmatch(device): raise PacketError('invalid device name %r' % device)
         if not isinstance(steps, list): raise PacketError('steps for %s must be a list' % device)
         for i, step in enumerate(steps):
-            validate_step(step, 'devices.%s[%d]' % (device, i))
+            validate_step(step, 'devices.%s[%d]' % (device, i), unknown)
             if step.get('releaseId') == PUBLISHED and not ({'runtime', 'debs'} & set(kinds)):
                 raise PacketError('devices.%s[%d]: "releaseId": "published" needs a runtime or debs publication in this packet' % (device, i))
     verify = doc.get('verify', [])
@@ -357,6 +382,18 @@ def validate_doc(doc):
         if type(status) is not int or not 100 <= status <= 599: raise PacketError(where + ': invalid expectStatus')
         if 'expectJsonContains' in check and not isinstance(check['expectJsonContains'], dict):
             raise PacketError(where + ': expectJsonContains must be an object')
+    for where in unknown or []:
+        device, i = where[len('devices.'):].rsplit('[', 1); i = int(i.rstrip(']'))
+        steps, verb = devices[device], devices[device][i]['verb']
+        if 'debs' not in kinds or not 0 < leading_update(steps) <= i:
+            raise PacketError('%s: unknown step verb %r. This CLI can leave it to the CLI the run installs only when the packet '
+                              'publishes packages (debs) and %s updates to the published release in its first steps, before it'
+                              % (where, verb, 'every device' if device == '*' else device))
+    return unknown or []
+
+def handed_over(doc, device, deferred):
+    """The steps of this device that its installed CLI leaves to the CLI the run installs."""
+    return [w for w in deferred if w.startswith('devices.%s[' % device) or w.startswith('devices.*[')]
 
 def read_sums(directory):
     path = directory / 'SHA256SUMS'
@@ -475,6 +512,7 @@ class Packet:
         self.checked = len(files) if checked is None else checked     # how many files were compared with SHA256SUMS
         self.record = {'packet': doc, 'files': files}
         self.run_id = sha256_bytes(canonical(self.record).encode())
+        self.deferred = []      # steps this CLI leaves to the CLI the run installs (validate_doc)
 
 def load_packet(path):
     directory = Path(path)
@@ -486,7 +524,7 @@ def load_packet(path):
     try: doc = json.loads((directory / 'release-run.json').read_text(), object_pairs_hook=_no_duplicates)
     except ValueError as exc:
         raise PacketError('release-run.json is not valid JSON: %s' % exc)
-    validate_doc(doc)
+    deferred = validate_doc(doc, hand_over=may_hand_over())
     publications, catalogs, folded = [], [], 0
     for i, item in enumerate(doc.get('publish', [])):
         where = 'publish[%d]' % i
@@ -534,13 +572,15 @@ def load_packet(path):
     # The set goes first: adding it rebuilds the core's release notice from what is published, and between the
     # runtime images and the packages that notice would name a release that is neither the old one nor the new.
     publications = sorted(publications, key=lambda p: ('dependencies', 'runtime', 'debs').index(p['kind'])) + catalogs
-    return Packet(directory, doc, dict(sorted(files.items())), publications, len(files) + folded)
+    pk = Packet(directory, doc, dict(sorted(files.items())), publications, len(files) + folded)
+    pk.deferred = deferred
+    return pk
 
 def record_problem(record):
     """Validate a record received from the core (same closed schema, no files on disk). Returns None or a reason."""
     try:
         _closed(record, {'packet', 'files'}, {'packet', 'files'}, 'record')
-        validate_doc(record['packet'])
+        validate_doc(record['packet'], hand_over=may_hand_over())
         if not isinstance(record['files'], dict) or any(not HEX64.fullmatch(str(v)) for v in record['files'].values()):
             raise PacketError('record files are invalid')
     except PacketError as exc:
@@ -585,6 +625,8 @@ def verify_for(doc, device):
 
 def describe_step(step):
     verb = step['verb']
+    if verb not in STEP_KEYS:
+        return '%s (a step this CLI does not know: the CLI this run installs on the device runs it)' % verb
     if verb == 'update-apply':
         if step['releaseId'] == PUBLISHED: return 'update this device to the release this run publishes (its id is assigned at publication)'
         return 'update this device to runtime release %s' % step['releaseId'][:12]
@@ -1447,6 +1489,9 @@ def cmd_check(deps, directory, expect=None):
         deps.say('REFUSED: check on %s: %s' % (deps.device(), exc)); return 1
     if not check_expect(deps, pk, expect, 'check', deps.device()): return 1
     for line in summary_lines(pk.record, pk.run_id, pk.publications): deps.say(line)
+    if pk.deferred:
+        deps.say('This CLI does not know %s; the run updates those devices first and hands the rest to the CLI it installs, '
+                 'in the same command.' % ', '.join(pk.deferred))
     deps.say('Packet is valid: %d file(s) match SHA256SUMS. Nothing was changed.' % pk.checked)
     return 0
 
@@ -1702,9 +1747,17 @@ def cmd_run(deps, directory, yes, expect=None, wait=None, submitted_by=None, hel
     lock = None if held else deps.try_lock(Path(deps.runs_dir) / 'run.lock')
     if lock is None and not held:
         deps.say('REFUSED: run on %s: another release run is at work on this core; try again when it has finished (isle release status)' % device); return 1
+    if held and handed_over(pk.doc, device, pk.deferred):
+        deps.say('REFUSED: run on %s: a packet offered by a member cannot hand its steps to a newer CLI (%s); run it on the core'
+                 % (device, ', '.join(pk.deferred))); return 1
     try: names = run_core(deps, pk, device, submitted_by)
+    except HandOver: names = None
     finally:
         if lock: lock.close()
+    if names is None:
+        argv = ['run', str(directory), '--yes'] + (['--expect', expect] if expect else []) \
+            + (['--no-wait'] if wait == 0 else ['--wait', '%g' % wait] if wait else [])
+        return deps.hand_over(argv)
     if not isinstance(names, list): return names
     if wait == 0: return 0
     return wait_for_members(deps, pk.run_id, names, member_wait_minutes(deps, pk.doc, names) if wait is None else wait)
@@ -1807,11 +1860,16 @@ def run_core(deps, pk, device, submitted_by=None):
                 receipt.end(e, 'done', 'published manifest ' + data['manifestSha256'][:12], data=data)
                 published.append(data)
         steps = steps_for(pk.doc, device)
-        if published and release_id:
+        later = handed_over(pk.doc, device, getattr(pk, 'deferred', []))
+        if release_id and (published or later):
             # A store app that is NEW in this release is unknown to the core's backend until the core itself runs the
             # release (the catalog entry comes with the backend image). So the core's leading backup / update steps
             # run before the wait below; without this the wait could never end (release 105, 2026-12-18).
             run_device_steps(deps, receipt, steps[:leading_update(steps)], published, release_id)
+            if later:
+                deps.say('Core %s is on the published release; its CLI now runs the rest of the plan (%s), in this same command.'
+                         % (device, ', '.join(later)))
+                raise HandOver()
         for data in published:
             e = receipt.begin('wait-served:' + data['app'], 'wait-served', 'wait until %s is served on apt.isle' % data['app'])
             if e is None: continue
@@ -1881,8 +1939,10 @@ def cmd_follow(deps, yes, auto=False):
     if lock is None:
         if auto: return 0
         deps.say('REFUSED: follow on %s: another release follow is already running on this device; try again when it has finished' % device); return 1
-    try: return follow_locked(deps, device, yes, auto)
+    try: code = follow_locked(deps, device, yes, auto)
+    except HandOver: code = None
     finally: lock.close()
+    return deps.hand_over(['follow', '--auto' if auto else '--yes']) if code is None else code
 
 def follow_locked(deps, device, yes, auto):
     deps.preload()
@@ -1944,6 +2004,11 @@ def follow_locked(deps, device, yes, auto):
         for key in ('halted', 'needs', 'waiting'): receipt.data.pop(key, None)
     receipt.save()
     try:
+        later = handed_over(record['packet'], device, validate_doc(record['packet'], hand_over=may_hand_over()))
+        if later:
+            run_device_steps(deps, receipt, steps[:leading_update(steps)], pubs, signed_release)
+            deps.say('%s is on the published release; its new CLI runs the rest (%s).' % (device, ', '.join(later)))
+            raise HandOver()
         run_device_steps(deps, receipt, steps, pubs, signed_release)
         if not run_verify(deps, receipt, verify_for(record['packet'], device)):
             raise Refused('verify', 'a verify check failed (see receipt)', state='failed')
