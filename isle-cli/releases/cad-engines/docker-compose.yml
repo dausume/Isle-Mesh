@@ -1,0 +1,16 @@
+# cad-engines: the FreeCAD worker of mech and mathshapes (geometry, STEP/FCStd import and export, and the mech
+# assembly build: B-rep properties, inertia, STL and BREP of each part). Fixed calls, stateless, no arbitrary code.
+# Each build runs in its own FreeCAD subprocess, one at a time; measured peak 243 MiB across the shelf builds, so the
+# 2 GiB cap leaves room for larger parts. Its two gunicorn workers import FreeCAD for about 50 s before /capability
+# answers (release.json health.startSeconds). The image name below is a placeholder; `isle store build` writes the
+# built name in its place.
+# PIN-AT-BUILD (this marker line is dropped from built output)
+services:
+  cad-engines:
+    image: cad-engines/cad-engines:PIN-AT-BUILD
+    restart: unless-stopped
+    mem_limit: 2000m
+    cpus: 2.0
+    pids_limit: 256
+    environment:
+      WORKER_KEEPALIVE_S: "20"

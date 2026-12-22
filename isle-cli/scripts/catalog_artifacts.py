@@ -81,6 +81,7 @@ def validate_manifest(m):
         if not isinstance(d['domain'],str) or not isinstance(d['parent'],str) or not NAME.fullmatch(d['parent']) or not DOMAIN.fullmatch(d['domain']):raise ValueError('Invalid deploy.domain/deploy.parent')
     path=m.get('health',{'path':'/'}).get('path')
     validate_path(path)
+    start_seconds(m)
     if 'maxUpload' in d:upload_size.validate(d['maxUpload'])   # the largest request body the app takes through its agent
     doors(m)
     if 'storageSlots' in m:   # the storage slots of the release (isle storage slot): refused here, before anything is fetched
@@ -91,6 +92,13 @@ def validate_manifest(m):
         if not isinstance(ref,str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,255}',ref):raise ValueError('Invalid image reference')
         descriptor(image['archive']);digest(image.get('configDigest'))
         if 'manifestDigest' in image:digest(image['manifestDigest'])
+
+def start_seconds(m):
+    # health.startSeconds: how long the app needs from start to its first healthy answer (a worker that imports a
+    # large library first).  Absent = 0: the install probes as every app always has.
+    value=m.get('health',{}).get('startSeconds',0)
+    if type(value) is not int or not 0<=value<=900:raise ValueError('Invalid health.startSeconds (0..900)')
+    return value
 
 def manifest_document(release):
     descriptor(release)
@@ -172,6 +180,8 @@ def install(catalog,instance,staged=False,binds=(),dataset=None,served=None):
     path=health.get('path')
     validate_path(path)
     args+=['--health-path',path]
+    wait=start_seconds(m)
+    if wait:args+=['--health-wait',str(wait)]
     if 'maxUpload' in d:args+=['--max-upload',upload_size.validate(d['maxUpload'])]
     for door in doors(m):args+=['--door','%s=%s:%d'%(door['name'],door['service'],door['port'])]
     if staged:args+=['--staged']
@@ -188,13 +198,13 @@ def install(catalog,instance,staged=False,binds=(),dataset=None,served=None):
     if (installed/'docker-compose.yml').is_file():
         atomic(installed/'release.json',dict(name=m['name'],version=m['version'],manifestSha256=entry['install_plan']['release']['sha256'],health=health))
     if result:return result
-    return wait_ready(instance,ident,Path(os.environ['ISLE_OPERATION_DIR']))
+    return wait_ready(instance,ident,Path(os.environ['ISLE_OPERATION_DIR']),start_seconds(m))
 
-def wait_ready(instance,ident,directory):
+def wait_ready(instance,ident,directory,start=0):
     stage(ident,'verifying-readiness')
     spec=importlib.util.spec_from_file_location('isle_app_status',SCRIPTS/'app-status.py')
     readiness=importlib.util.module_from_spec(spec);spec.loader.exec_module(readiness)
-    deadline=time.monotonic()+60
+    deadline=time.monotonic()+max(60,start)
     while True:
         report=readiness.status(instance)
         atomic(directory/'readiness.json',report)
