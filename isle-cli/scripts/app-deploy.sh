@@ -5,7 +5,7 @@
 #
 #   isle app deploy <name> --compose <file> [--service <svc>]
 #                   [--port <p>] [--domain <name>.isle]
-#                   [--health-path /] [--protocol http] [--engine <kind>[@<url>]]
+#                   [--health-path /] [--health-wait <seconds>] [--protocol http] [--engine <kind>[@<url>]]
 #                   [--max-upload <size>]
 #                   [--staged] [--bind ISLE_DATASET_PATH=<abs dir> --dataset <ds>]
 #
@@ -49,7 +49,7 @@ die(){ echo -e "${R}[FAIL]${N} $*"; exit 1; }
 NAME="${1:-}"; shift || true
 [ -n "$NAME" ] && [ "${NAME#-}" = "$NAME" ] || die "usage: isle app deploy <name> --compose <file> [--service <svc>] [--port <p>] [--domain <d>] [--engine <kind>=<url>]"
 DOORS=()
-COMPOSE=""; IMAGE=""; SERVICE=""; PORT=""; DOMAIN="$NAME.isle"; PROTOCOL="http"; ENGINE=""; HEALTH_PATH="/"; STAGED=0; BIND=""; DATASET=""; MAX_UPLOAD=""
+COMPOSE=""; IMAGE=""; SERVICE=""; PORT=""; DOMAIN="$NAME.isle"; PROTOCOL="http"; ENGINE=""; HEALTH_PATH="/"; HEALTH_WAIT=0; STAGED=0; BIND=""; DATASET=""; MAX_UPLOAD=""
 while [ $# -gt 0 ]; do case "$1" in
     --compose) COMPOSE="$2"; shift 2 ;;
     --image) IMAGE="$2"; shift 2 ;;
@@ -59,6 +59,7 @@ while [ $# -gt 0 ]; do case "$1" in
     --protocol) PROTOCOL="$2"; shift 2 ;;
     --engine) ENGINE="$2"; shift 2 ;;
     --health-path) HEALTH_PATH="$2"; shift 2 ;;
+    --health-wait) HEALTH_WAIT="${2:-}"; shift 2 || die "--health-wait needs seconds" ;;
     --max-upload) MAX_UPLOAD="${2:-}"; shift 2 || die "--max-upload needs a size" ;;
     --staged) STAGED=1; shift ;;
     --bind) BIND="${2:-}"; shift 2 || die "--bind needs PARAM=PATH" ;;
@@ -67,6 +68,9 @@ while [ $# -gt 0 ]; do case "$1" in
     *) die "unknown arg: $1" ;;
 esac; done
 python3 "$SCRIPT_DIR/health_probe.py" "$HEALTH_PATH" || die "invalid health path"
+# --health-wait: how long the app needs from start to a healthy answer (its release says health.startSeconds); the
+# route is probed for at least that long, and never for less than the 12 tries every app has had.
+[[ "$HEALTH_WAIT" =~ ^[0-9]{1,3}$ ]] && [ "$HEALTH_WAIT" -le 900 ] || die "invalid --health-wait (0..900 seconds); nothing was changed"
 UPLOAD_ARGS=()
 if [ -n "$MAX_UPLOAD" ]; then
     python3 "$SCRIPT_DIR/upload_size.py" "$MAX_UPLOAD" || die "invalid --max-upload; nothing was changed"
@@ -353,10 +357,13 @@ PYADDR
     fi
     RESOLVE_ARGS=(--resolve "$DOMAIN:443:$PROBE_IP")
 fi
-for attempt in {1..12}; do
+HEALTH_DEADLINE=$(( $(date +%s) + HEALTH_WAIT )); attempt=0
+while :; do
+    attempt=$((attempt + 1))
     if curl "${RESOLVE_ARGS[@]+"${RESOLVE_ARGS[@]}"}" --http1.1 --fail --silent --show-error --connect-timeout 2 --max-time 4 "https://$DOMAIN$HEALTH_PATH" -o /dev/null 2>/dev/null; then
         READY=1; break
     fi
+    [ "$attempt" -ge 12 ] && [ "$(date +%s)" -ge "$HEALTH_DEADLINE" ] && break
     sleep 2
 done
 [ "$READY" = 1 ] || die "installed files retained, but https://$DOMAIN is not healthy yet; retry this same instance after checking its route and service logs"

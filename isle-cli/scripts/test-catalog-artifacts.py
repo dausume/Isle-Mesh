@@ -157,6 +157,25 @@ class Artifacts(unittest.TestCase):
   _,calls=self.install_domain(dict(maxUpload='2g'),{},'alpha',name='alpha')
   deploy=calls[-1];self.assertEqual(deploy[deploy.index('--max-upload')+1],'2g')
   _,calls=self.install_domain({},{},'alpha',name='alpha');self.assertNotIn('--max-upload',calls[-1])   # none declared: the agent's default
+ def test_an_app_that_needs_time_to_start_is_probed_that_long(self):
+  # health.startSeconds (a worker that imports FreeCAD first): the deploy probes its route that long, the readiness wait
+  # is never shorter; a release without it is deployed exactly as before.
+  def wait(calls):return calls[-1][calls[-1].index('--health-wait')+1] if '--health-wait' in calls[-1] else None
+  _,c=self.install_domain({},{},'cad-engines',name='cad-engines',health={'path':'/capability','startSeconds':120})
+  self.assertEqual(wait(c),'120')
+  _,c=self.install_domain({},{},'cad-engines',name='cad-engines',health={'path':'/capability'});self.assertIsNone(wait(c))
+  for bad in (-1,901,'120',1.5,True):
+   with self.assertRaisesRegex(ValueError,'startSeconds'):artifacts.validate_manifest(dict(deploy=dict(service='web',port=80),health=dict(path='/',startSeconds=bad),images=[]))
+  path,m=self.fixture('alpha');m['health']=dict(path='/',startSeconds=9999);path.write_text(json.dumps(m))
+  with self.assertRaisesRegex(ValueError,'startSeconds'):publish(path,self.root/'repo')
+  self.assertFalse((self.root/'repo/catalog').exists())   # refused before anything is written
+  loader=Mock();module=Mock();module.status.return_value={'deployed':False,'state':'runtime-started','error':'not yet'}
+  ticks=iter([0,61,119,121])
+  with patch.object(artifacts,'stage'),patch.object(artifacts.importlib.util,'spec_from_file_location',return_value=Mock(loader=loader)),patch.object(artifacts.importlib.util,'module_from_spec',return_value=module),patch.object(artifacts.time,'monotonic',side_effect=lambda:next(ticks)),patch.object(artifacts.time,'sleep'):
+   with self.assertRaisesRegex(ValueError,'not yet'):artifacts.wait_ready('cad-engines','a'*32,self.root,120)
+  self.assertEqual(module.status.call_count,3)   # still waited at 61 s and 119 s, gave up only past 120 s
+  deploy=(Path(__file__).resolve().parent/'app-deploy.sh').read_text()
+  self.assertIn('[ "$attempt" -ge 12 ] && [ "$(date +%s)" -ge "$HEALTH_DEADLINE" ] && break',deploy)
  def test_an_unreadable_upload_size_is_refused_when_validated_and_when_published(self):
   artifacts.validate_manifest(dict(deploy=dict(service='web',port=80,maxUpload='64m'),images=[]))
   for bad in ('64M','2g;','',None,64):

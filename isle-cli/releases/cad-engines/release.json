@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "name": "cad-engines",
+  "version": "2026.12.21-1",
+  "images": [
+    {
+      "ref": "cad-engines/cad-engines:PIN-AT-BUILD",
+      "buildFrom": "polari/cad-engines:freecad-1.1.4",
+      "archive": {"source": "images/cad-engines.tar"},
+      "configDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "manifestDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ],
+  "compose": {"source": "docker-compose.yml"},
+  "deploy": {"service": "cad-engines", "port": 9600, "engine": "cad", "maxUpload": "64m"},
+  "health": {"path": "/capability", "startSeconds": 120}
+}
