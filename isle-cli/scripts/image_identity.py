@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify typed image archive -> manifest -> config linkage, without extracting tar."""
 import hashlib,json,re,tarfile
+import gentle
 DIGEST=re.compile(r'sha256:[0-9a-f]{64}\Z')
 def digest(value):
     if not isinstance(value,str) or not DIGEST.fullmatch(value): raise ValueError('Expected typed sha256 image digest')
@@ -21,7 +22,7 @@ def verify_archive(path, image):
             if not member.isfile(): raise ValueError('Image blob is not a file')
             h=hashlib.sha256()
             with archive.extractfile(member) as stream:
-                for block in iter(lambda:stream.read(1024*1024),b''):h.update(block)
+                for block in gentle.stream_blocks(stream):h.update(block)   # paced: image blobs are GBs
             if 'sha256:'+h.hexdigest()!=ref: raise ValueError('Image blob checksum mismatch')
             return name
         if manifest:

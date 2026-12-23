@@ -7,15 +7,13 @@ from operations import atomic,stage,NAME
 from health_probe import validate_path
 import upload_size
 from image_identity import verify_archive,admit_installed,digest
+import gentle
 CACHE=Path('/var/lib/isle-mesh/artifacts')
 SCRIPTS=Path(__file__).resolve().parent
 MAX_SIZE=20*1024**3
 
 def sha(path):
-    h=hashlib.sha256()
-    with path.open('rb') as f:
-        for b in iter(lambda:f.read(1024*1024),b''):h.update(b)
-    return h.hexdigest()
+    return gentle.sha256_file(path)   # paced: a multi-GB archive is hashed without starving the device
 
 def descriptor(item):
     if not isinstance(item,dict):raise ValueError('Missing release artifact descriptor')
@@ -33,7 +31,7 @@ def fetch(item,target):
     if shutil.disk_usage(target.parent).free<item['size']+512*1024**2:raise ValueError('Insufficient disk for artifact and reserve')
     temporary=target.with_name(target.name+'.part')
     try:
-        subprocess.run(['curl','--http1.1','--fail','--silent','--show-error','--connect-timeout','10','--max-time','600','--max-filesize',str(item['size']),'--output',str(temporary),item['url']],check=True)
+        subprocess.run(['curl','--http1.1','--fail','--silent','--show-error','--connect-timeout','10','--max-time',str(max(600,item['size']//(4*1024*1024))),'--limit-rate',str(gentle.rate()),'--max-filesize',str(item['size']),'--output',str(temporary),item['url']],check=True)
         if temporary.stat().st_size!=item['size'] or sha(temporary)!=item['sha256']:raise ValueError('Artifact size/checksum mismatch')
         temporary.replace(target)
     finally:
@@ -140,7 +138,8 @@ def prepare(release, expected_name, instance=None):
         descriptor(image['archive'])
         archive=fetch(image['archive'],directory/'images'/(image['archive']['sha256']+'.tar'))
         verified=verify_archive(archive,image)
-        subprocess.run(['docker','load','--input',str(archive)],check=True,stdout=sys.stderr)
+        code=gentle.docker_load(archive,stdout=sys.stderr)
+        if code:raise subprocess.CalledProcessError(code,['docker','load','--input',str(archive)])
         actual=subprocess.run(['docker','image','inspect','--format','{{.Id}}',ref],capture_output=True,text=True,check=True).stdout.strip()
         admitted[ref]=admit_installed(actual,verified)
     for service in services.values():service['image']=admitted[service['image']]

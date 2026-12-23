@@ -5,6 +5,7 @@ from pathlib import Path
 from catalog_artifacts import CACHE, fetch
 from image_identity import verify_archive, admit_installed
 from runtime_reconcile import targets
+import gentle
 
 DESIRED=Path('/var/lib/isle-mesh/desired-release.json')
 def definitions(release, role):
@@ -38,7 +39,8 @@ def resolve(role, release=None):
         verified=verify_archive(archive,image)
         current=subprocess.run(['docker','image','inspect','--format','{{.Id}}',image['configDigest']],capture_output=True,text=True)
         if current.returncode or current.stdout.strip() not in verified:
-            subprocess.run(['docker','load','--input',str(archive)],check=True)
+            code=gentle.docker_load(archive)
+            if code:raise subprocess.CalledProcessError(code,['docker','load','--input',str(archive)])
         # Docker may address an OCI image by manifest rather than config digest.
         for candidate in [image['configDigest'],image.get('manifestDigest'),image['ref']]:
             if not candidate:continue
