@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import hashlib,importlib.util,io,json,os,subprocess,tarfile,tempfile,unittest
+os.environ['ISLE_GENTLE']='0'   # these tests patch subprocess.run for docker load; the paced load is tested in test-gentle.py
 from pathlib import Path
 from unittest.mock import patch,Mock
 import catalog_artifacts as artifacts
@@ -175,7 +176,8 @@ class Artifacts(unittest.TestCase):
    with self.assertRaisesRegex(ValueError,'not yet'):artifacts.wait_ready('cad-engines','a'*32,self.root,120)
   self.assertEqual(module.status.call_count,3)   # still waited at 61 s and 119 s, gave up only past 120 s
   deploy=(Path(__file__).resolve().parent/'app-deploy.sh').read_text()
-  self.assertIn('[ "$attempt" -ge 12 ] && [ "$(date +%s)" -ge "$HEALTH_DEADLINE" ] && break',deploy)
+  self.assertIn('if [ "$attempt" -ge 12 ] && [ "$(date +%s)" -ge "$HEALTH_DEADLINE" ]; then',deploy)
+  self.assertIn('gentle.py" busy',deploy)   # past the deadline, a busy device gets more time instead of a failed install
  def test_an_unreadable_upload_size_is_refused_when_validated_and_when_published(self):
   artifacts.validate_manifest(dict(deploy=dict(service='web',port=80,maxUpload='64m'),images=[]))
   for bad in ('64M','2g;','',None,64):

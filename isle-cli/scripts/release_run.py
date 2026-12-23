@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from operations import NAME, atomic   # the app-name pattern and the journal's atomic writer
 from supported_os import MARKER as SET_MARKER, load as supported_systems, system_of
 import wait_limits                    # one place for the deploy and release waits
+import gentle                         # release work never starves the device (pacing, priority, calm)
 
 SCRIPTS = Path(__file__).resolve().parent
 API = 'https://api.polari.isle'
@@ -105,6 +106,9 @@ class Deps:
     scripts = SCRIPTS
 
     def say(self, line=''): print(line, flush=True)
+    def calm(self):
+        """Before a heavy step: wait while this device is busy (at most gentle.CALM_HOLD), never fail."""
+        return gentle.calm(say=self.say)
     def time(self): return time.time()
     def sleep(self, seconds): time.sleep(seconds)
     def now(self): return datetime.now(timezone.utc).isoformat()
@@ -234,10 +238,7 @@ def canonical(value):
 def sha256_bytes(raw): return hashlib.sha256(raw).hexdigest()
 
 def sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for block in iter(lambda: f.read(1024 * 1024), b''): h.update(block)
-    return h.hexdigest()
+    return gentle.sha256_file(path)    # paced, out of the page cache again: a packet holds multi-GB images
 
 def _no_duplicates(pairs):
     keys = [k for k, _ in pairs]
@@ -876,13 +877,30 @@ def step_name(step):
     return (step['verb'] + ' ' + (step.get('app') or step.get('releaseId', '')[:12] or step.get('module', '') or step.get('name', '')
                                   or step.get('instance', ''))).rstrip()
 
+STORE_RETRIES = 2
+
 def exec_store_install(deps, step, e):
+    """isle store install through the journal.  An install that fails on a busy device is not the end: the deploy's
+    later calls (registration, DNS, the core's API, the health probe) have short limits, and on a device that is
+    loading a multi-GB image they can run out while nothing is wrong (release 107, 2026-12-22: cad-engines answered a
+    minute after its install had failed).  A retryable failure waits for the device to calm down and for the core,
+    then the SAME operation is retried, up to STORE_RETRIES times."""
     name = step_name(step)
     poll(deps, 'gate ' + step['app'], lambda: served_missing(deps, step['app'], step['manifestSha256']), served_limit(deps, 'wait-served:' + step['app']))
     code, op = journaled(deps, ['store', 'install', step['app'], '--yes'])
-    if code: raise Refused(name, 'store install failed (exit %d)' % code, op, 'failed')
+    tries = 0
+    while code and op and tries < STORE_RETRIES and operation_status(deps, op).get('retryable'):
+        tries += 1
+        deps.say('store install of %s failed (exit %d); waiting for the device and the core, then retry %d of %d of operation %s'
+                 % (step['app'], code, tries, STORE_RETRIES, op[:8]))
+        deps.calm()
+        try: poll(deps, 'retry ' + op[:8], lambda: modules_ready(deps) + apt_ready(deps), deps.modules_limit)
+        except Refused as r:
+            r.operation, r.slow = op, CORE_NOT_READY; raise
+        code, _ = journaled(deps, [op], action='retry')
+    if code: raise Refused(name, 'store install failed (exit %d)%s' % (code, ' after %d retries' % tries if tries else ''), op, 'failed')
     installed_release_ok(deps, step, op)
-    return op, 'installed %s %s' % (step['app'], step['version'])
+    return op, 'installed %s %s%s' % (step['app'], step['version'], ' after %d retr%s' % (tries, 'y' if tries == 1 else 'ies') if tries else '')
 
 def modules_ready(deps, api=API, module=None):
     """The backend at `api` says its modules are up; with `module`, also that this one is online there."""
@@ -1097,6 +1115,7 @@ def run_device_steps(deps, receipt, steps, publications, release_id=None):
         if e is None:
             deps.say('skip (already done): ' + describe_step(step)); continue
         deps.say('step %d/%d: %s' % (i + 1, len(steps), describe_step(step)))
+        deps.calm()
         pub = next((p for p in publications if step['verb'] == 'store-install' and p.get('app') == step['app']), None)
         try:
             if pub and pub['manifestSha256'] != step['manifestSha256']:
@@ -1506,6 +1525,38 @@ def fact(device, key):
         return f.get('value') if f.get('status', 'observed') == 'observed' else None
     except (KeyError, TypeError, AttributeError): return None
 
+def _size(path):
+    try: return path.stat().st_size
+    except OSError: return 0
+
+def member_bytes(pk, steps):
+    """What a member device receives of this packet: the packages when it updates, the runtime images of the
+    'remote' role, and the images of each store app it installs.  The core copies and publishes the whole packet;
+    a member never sees the rest (release 107: the check asked pol-core for twice the 4.7 GB packet, cad-engines
+    image included, which only the core installs)."""
+    total = 0
+    if any(s.get('verb') == 'update-apply' for s in steps):
+        for p in pk.publications:
+            if p['kind'] == 'debs':
+                total += sum(_size(pk.directory / p['dir'] / n) for n in p['files'])
+            elif p['kind'] == 'runtime':
+                try: manifest = json.loads((pk.directory / p['manifest']).read_text())
+                except (OSError, ValueError): continue
+                for row in manifest.get('runtimes', {}).get('remote', []):
+                    archive = (row.get('image') or {}).get('archive') or {}
+                    if isinstance(archive.get('source'), str): total += _size((pk.directory / p['manifest']).parent / archive['source'])
+                    elif isinstance(archive.get('size'), int): total += archive['size']
+    installs = {s['app'] for s in steps if s.get('verb') == 'store-install'}
+    for p in pk.publications:
+        if p['kind'] != 'catalog' or p['app'] not in installs: continue
+        try: release = json.loads((pk.directory / p['path']).read_text())
+        except (OSError, ValueError): continue
+        beside = (pk.directory / p['path']).parent
+        for image in release.get('images', []):
+            source = ((image or {}).get('archive') or {}).get('source')
+            if isinstance(source, str): total += _size(beside / source)
+    return total
+
 def live_problems(deps, pk):
     """The plan against the isle as it is now, changing nothing. -> (problems, notes). ADVISORY ONLY, like the member
     reports it reads: it drives what isle release check --live prints and its exit code, never what a run does.
@@ -1517,6 +1568,8 @@ def live_problems(deps, pk):
     if listing is None: notes.append('the device list cannot be read, so devices, memory and disk were not checked')
     by_name = {d['name']: d for d in listing or []}
     brought = {p['app'] for p in pk.publications if p['kind'] == 'catalog'}
+    try: core = deps.device() if deps.mode() == 'core' else None
+    except Exception: core = None
     size = sum((pk.directory / rel).stat().st_size for rel in pk.files if not rel.endswith('/') and (pk.directory / rel).is_file())
     status, body = deps.http(API + '/api/islemesh/catalog')
     try: entries = json.loads(body)['entries'] if status == 200 else None
@@ -1549,9 +1602,9 @@ def live_problems(deps, pk):
         if need_mib and isinstance(free, int) and free < need_mib:
             problems.append('%s reports %d MiB of memory free; its instances may need %d MiB while they start (estimate)' % (device, free, need_mib))
         disk = fact(d, 'resources.root_disk_free_mib')
-        updates = any(s.get('verb') == 'update-apply' for s in steps)
-        if updates and isinstance(disk, int) and disk * 1024 * 1024 < 2 * size:
-            problems.append('%s reports %d MiB of disk free; this release needs about %d MiB there' % (device, disk, 2 * size // (1024 * 1024)))
+        need = 2 * (size if device == core else member_bytes(pk, steps))
+        if need and isinstance(disk, int) and disk * 1024 * 1024 < need:
+            problems.append('%s reports %d MiB of disk free; this release needs about %d MiB there' % (device, disk, need // (1024 * 1024)))
     for where in pk.deferred: notes.append('%s is left to the CLI the run installs on that device' % where)
     return problems, notes
 
@@ -1697,9 +1750,12 @@ def copy_packet(deps, pk, dest):
             fd, _ = nofollow_open(rel)
             target = dest / rel
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            h = hashlib.sha256()
+            h, pacer, written, flushed = hashlib.sha256(), gentle.Pacer(), 0, 0
             with os.fdopen(fd, 'rb') as src, os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as out:
-                for block in iter(lambda: src.read(1024 * 1024), b''): h.update(block); out.write(block)
+                # Paced and written back in small steps: the copy of a multi-GB packet never starves the device.
+                for block in gentle.stream_blocks(src, pacer):
+                    h.update(block); out.write(block); written += len(block)
+                    if written - flushed >= gentle.FLUSH_EVERY: out.flush(); os.fdatasync(out.fileno()); flushed = written
                 out.flush(); os.fsync(out.fileno())
             if rel in sums and h.hexdigest() != sums[rel]: raise PacketError('checksum mismatch for %s while copying' % rel)
         with open(os.open(dest / 'SHA256SUMS', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as out: out.write(raw)
@@ -1794,6 +1850,7 @@ def kept_runtime_here(deps, pk, receipt):
                           % (', '.join(missing), 'it' if len(missing) == 1 else 'them', 'that file' if len(missing) == 1 else 'those files'))
 
 def run_publish(deps, receipt, e, argv, name, data=None):
+    deps.calm()
     code, _ = deps.run(argv, stream=True)
     if code:
         receipt.end(e, 'failed', '%s failed (exit %d)' % (name, code))
@@ -2213,6 +2270,7 @@ def parse_args(args, flags, valued):
     return pos, opts
 
 def main(argv, deps=None):
+    if deps is None and argv[:1] and argv[0] in ('run', 'follow'): gentle.lower_priority()   # a release run is background work
     deps = deps or Deps()
     try:
         cmd = argv[0] if argv else 'help'

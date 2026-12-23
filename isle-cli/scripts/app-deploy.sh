@@ -358,12 +358,21 @@ PYADDR
     RESOLVE_ARGS=(--resolve "$DOMAIN:443:$PROBE_IP")
 fi
 HEALTH_DEADLINE=$(( $(date +%s) + HEALTH_WAIT )); attempt=0
+# A busy device is not an unhealthy app: past the deadline the probe keeps going while the device is under pressure
+# (gentle.py busy), up to BUSY_EXTRA more seconds.  A deploy may take as long as it needs; it must not fail only
+# because something else made the device slow.
+BUSY_EXTRA=900; BUSY_DEADLINE=$(( HEALTH_DEADLINE + BUSY_EXTRA )); said_busy=0
 while :; do
     attempt=$((attempt + 1))
-    if curl "${RESOLVE_ARGS[@]+"${RESOLVE_ARGS[@]}"}" --http1.1 --fail --silent --show-error --connect-timeout 2 --max-time 4 "https://$DOMAIN$HEALTH_PATH" -o /dev/null 2>/dev/null; then
+    if curl "${RESOLVE_ARGS[@]+"${RESOLVE_ARGS[@]}"}" --http1.1 --fail --silent --show-error --connect-timeout 5 --max-time 20 "https://$DOMAIN$HEALTH_PATH" -o /dev/null 2>/dev/null; then
         READY=1; break
     fi
-    [ "$attempt" -ge 12 ] && [ "$(date +%s)" -ge "$HEALTH_DEADLINE" ] && break
+    if [ "$attempt" -ge 12 ] && [ "$(date +%s)" -ge "$HEALTH_DEADLINE" ]; then
+        why=$(python3 "$SCRIPT_DIR/gentle.py" busy 2>/dev/null) || why=""
+        [ -n "$why" ] && [ "$(date +%s)" -lt "$BUSY_DEADLINE" ] || break
+        [ "$said_busy" = 1 ] || { echo "   $DOMAIN not healthy yet and $why; waiting longer"; said_busy=1; }
+        sleep 5; continue
+    fi
     sleep 2
 done
 [ "$READY" = 1 ] || die "installed files retained, but https://$DOMAIN is not healthy yet; retry this same instance after checking its route and service logs"

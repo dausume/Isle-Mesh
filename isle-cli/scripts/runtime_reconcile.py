@@ -8,6 +8,7 @@ from pathlib import Path
 from catalog_artifacts import fetch,CACHE,descriptor
 from image_identity import verify_archive,admit_installed,digest
 from operations import atomic
+import gentle
 CANONICAL=Path('/etc/isle-mesh/device-name')
 DESIRED=Path('/var/lib/isle-mesh/desired-release.json')
 OVERLAYS=Path('/var/lib/isle-mesh/runtime-overlays')
@@ -88,7 +89,9 @@ def reconcile(release,mode):
         path=fetch(artifact,CACHE/'runtime'/(artifact['sha256']+'.tar'))
         verified=verify_archive(path,image)
         current=subprocess.run(['docker','image','inspect','--format','{{.Id}}',image['ref']],capture_output=True,text=True)
-        if current.returncode or current.stdout.strip() not in verified:run(['docker','load','--input',str(path)])
+        if current.returncode or current.stdout.strip() not in verified:
+            code=gentle.docker_load(path)
+            if code:raise subprocess.CalledProcessError(code,['docker','load','--input',str(path)])
         actual=run(['docker','image','inspect','--format','{{.Id}}',image['ref']],capture_output=True,text=True).stdout.strip()
         admit_installed(actual,verified)
         config=json.loads(overlay.read_text()) if overlay.exists() else {'services':{}}
@@ -131,7 +134,7 @@ def reconcile(release,mode):
             if state['Config'].get('Image')!=actual:raise ValueError('Running container does not request the admitted image')
             health=state['State'].get('Health',{}).get('Status')
             if state['State'].get('Running') and health in (None,'healthy'):break
-            if time.monotonic()>deadline:raise RuntimeError('Runtime health did not converge: '+name)
+            if time.monotonic()>deadline and not busy_grace(deadline):raise RuntimeError('Runtime health did not converge: '+name)
             time.sleep(2)
     # Existing proxy must resolve upstreams again after containers change IPs.
     agent='isle-vlan-agent' if mode=='core' else 'isle-remote-agent'
@@ -144,6 +147,28 @@ def reconcile(release,mode):
             if u.scheme!='https' or not (u.hostname or '').endswith('.isle') or u.username or u.password:raise ValueError('Invalid runtime health URL')
             wait_route(item['healthUrl'],item.get('readinessTimeoutSeconds',180))
     if refused:raise RuntimeError('Refused to restart (storage check failed): '+', '.join(refused))
+    prune_cache(rows)
+
+BUSY_EXTRA=900
+def busy_grace(deadline):
+    """Past a readiness deadline: True while the device is busy and BUSY_EXTRA has not run out too.  A busy device
+    is not an unhealthy service; the wait goes on instead of failing the update."""
+    return gentle.busy() is not None and time.monotonic()<deadline+BUSY_EXTRA
+
+def prune_cache(rows,cache=None):
+    """After a reconcile that converged: the downloaded image archives this release does not name are removed.
+    The folder is only a download cache (a later update fetches what it needs again from apt.isle); left alone it
+    grew by about 1.1 GB a release (pol-core, 2026-12-22: 14 GB of archives from November on).  Returns the names removed."""
+    cache=Path(cache or CACHE/'runtime')
+    keep={item['image']['archive']['sha256']+'.tar' for item in rows if isinstance(item.get('image',{}).get('archive',{}).get('sha256'),str)}
+    removed=[]
+    if not cache.is_dir() or not keep:return removed
+    for path in sorted(cache.glob('*.tar')):
+        if path.name in keep or not re.fullmatch(r'[0-9a-f]{64}\.tar',path.name):continue
+        try:path.unlink();removed.append(path.name)
+        except OSError:pass
+    if removed:print('runtime reconcile: removed %d cached image archive(s) this release does not use' % len(removed))
+    return removed
 
 def wait_route(url,timeout):
     deadline=time.monotonic()+timeout
@@ -152,7 +177,7 @@ def wait_route(url,timeout):
             run(['curl','--http1.1','--fail','--silent','--show-error','--connect-timeout','3','--max-time','8','--output','/dev/null',url],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
             return
         except subprocess.CalledProcessError as error:
-            if time.monotonic()>=deadline:raise RuntimeError('Trusted runtime readiness did not converge within '+str(timeout)+' seconds: '+url) from error
+            if time.monotonic()>=deadline and not busy_grace(deadline):raise RuntimeError('Trusted runtime readiness did not converge within '+str(timeout)+' seconds: '+url) from error
             time.sleep(2)
 
 

@@ -8,6 +8,7 @@ from health_probe import validate_path
 import upload_size
 from repository_lock import publication_lock
 import storage_placement
+import gentle
 REPO=Path('/etc/isle-mesh/apt/repo')
 
 def _fsync(path):
@@ -22,7 +23,7 @@ def publish_asset(d,source_dir,destination,repo):
     target=destination/(h+original.suffix)
     if target.exists() and sha(target)!=h:raise ValueError('Existing immutable artifact differs')
     if not target.exists():
-        tmp=target.with_name(target.name+'.part');shutil.copyfile(original,tmp)
+        tmp=target.with_name(target.name+'.part');gentle.copy(original,tmp)   # paced: never a 3 GB burst on the core's disk
         if sha(tmp)!=h:tmp.unlink();raise ValueError('Source changed during publication')
         tmp.chmod(0o644);_fsync(tmp);tmp.replace(target);_fsync(target.parent)
     d.pop('source');d.update(url='https://apt.isle/'+str(target.relative_to(repo)),sha256=h,size=size)

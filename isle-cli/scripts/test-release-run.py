@@ -136,6 +136,7 @@ def full_packet(t, **kw):
 
 class Fake(rr.Deps):
     """Scripted world. now/time are a fake clock that sleep() advances."""
+    def calm(self): self.calmed = getattr(self, 'calmed', 0) + 1; return 0   # the real one reads /proc/pressure
     def __init__(self, root, mode='core', device='core1'):
         self.clock, self.said, self.argv, self.events, self.reports = time.time() + 3600, [], [], [], []
         self.root, self.ca_dir, self.approval_dir = Path(root), PKI.dir, Path(root) / 'approval'
@@ -271,6 +272,11 @@ class Fake(rr.Deps):
             self.events.append('update')
             rc = self.update_rcs.pop(0)
             return rc, 'Operation: ' + 'd' * 32 + '\n'
+        if 'operations.py retry' in joined and argv[-1] == 'c' * 32:     # the store install's operation, retried
+            self.events.append('retry')
+            rc = self.install_retry_rcs.pop(0) if getattr(self, 'install_retry_rcs', None) else self.install_rc
+            if not rc: self.files['/etc/isle-mesh/apps/%s/release.json' % (self.instance or APP)] = {'name': APP, 'version': VER, 'manifestSha256': MSHA}
+            return rc, 'Operation: ' + 'c' * 32 + '\n'
         if 'operations.py retry' in joined:
             self.events.append('retry')
             if hasattr(self, 'deploy_retry_rc'): self.retry_argv = list(argv); return self.deploy_retry_rc, 'Operation: ' + 'a' * 32 + '\n'
@@ -548,7 +554,22 @@ def store_install_checks_version_and_image():
         assert 'notice' not in f.events
     with tmp() as t:
         d = make_packet(t); f = Fake(t); f.install_rc = 1
-        assert rr.main(['run', str(d), '--yes'], f) == 1 and 'store install failed' in refused(f)[0]
+        assert rr.main(['run', str(d), '--yes'], f) == 1 and 'store install failed' in refused(f)[0] and 'after 2 retries' in refused(f)[0]
+        assert f.events.count('install') == 1 and f.events.count('retry') == rr.STORE_RETRIES, f.events
+    with tmp() as t:                                         # not retryable: no retry
+        d = make_packet(t); f = Fake(t); f.install_rc = 1; f.status_retryable = False
+        assert rr.main(['run', str(d), '--yes'], f) == 1 and f.events.count('retry') == 0
+
+@test
+def a_store_install_that_failed_on_a_busy_device_waits_and_is_retried():
+    # Release 107, 2026-12-22: cad-engines failed its install while the core was loaded, and answered a minute later.
+    with tmp() as t:
+        d = make_packet(t); f = Fake(t); f.install_rc = 1; f.install_retry_rcs = [0]
+        assert rr.main(['run', str(d), '--yes'], f) == 0, f.said
+        assert f.events.count('install') == 1 and f.events.count('retry') == 1
+        assert any('retry 1 of 2' in s for s in f.said) and f.calmed >= 2, f.said    # calmed before the step and before the retry
+        receipt = json.loads(next(f.runs_dir.glob('*/receipt.json')).read_text())
+        assert any(s['verb'] == 'store-install' and s['state'] == 'done' and 'after 1 retry' in s['detail'] for s in receipt['steps']), receipt
 
 @test
 def update_apply_retries_exactly_once():

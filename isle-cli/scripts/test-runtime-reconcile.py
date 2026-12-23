@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json,os,subprocess,tempfile,unittest
+os.environ['ISLE_GENTLE']='0'   # these tests patch subprocess.run for docker load; the paced load is tested in test-gentle.py
 from pathlib import Path
 from unittest.mock import patch
 import runtime_reconcile as runtime
